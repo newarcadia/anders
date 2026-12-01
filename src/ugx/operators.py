@@ -73,6 +73,11 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
         description="Also write loaded DDX dependencies under the art root required by the UGX material paths",
         default=True,
     )
+    allow_missing_skin_bindings: BoolProperty(
+        name="Allow Missing Skin Bindings",
+        description="Allow mesh sections to use bones omitted from the Granny mesh bindings",
+        default=False,
+    )
     expected_cache_version = None
     export_visual: BoolProperty(name='Export VIS, Damage and UAX', description='Write visual definitions, damage data, bone points and linked animation actions alongside the model', default=False)
 
@@ -104,6 +109,11 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
                 bpy.ops.object.mode_set(mode="EDIT")
 
     def execute_export(self, context):
+        export_options = {
+            "export_loaded_textures": self.export_loaded_textures,
+            "export_visual": self.export_visual,
+            "allow_missing_skin_bindings": self.allow_missing_skin_bindings,
+        }
         selected_obj = context.object
         synchronize_ugx_export_meshes(selected_obj)
         obj = ugx_export_object_for(selected_obj)
@@ -132,11 +142,10 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
                             self.filepath,
                             getattr(self, "axis_forward", "Z"),
                             getattr(self, "axis_up", "Y"),
-                            export_loaded_textures=self.export_loaded_textures,
-                            export_visual=self.export_visual,
+                            **export_options,
                         )
                     else:
-                        outputs = export_new_v6_ugx(selected_obj, self.filepath, export_loaded_textures=self.export_loaded_textures, export_visual=self.export_visual)
+                        outputs = export_new_v6_ugx(selected_obj, self.filepath, **export_options)
                     self.report_texture_exports(outputs)
                     self.report(
                         {"INFO"},
@@ -157,11 +166,10 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
                             self.filepath,
                             getattr(self, "axis_forward", "Z"),
                             getattr(self, "axis_up", "Y"),
-                            export_loaded_textures=self.export_loaded_textures,
-                            export_visual=self.export_visual,
+                            **export_options,
                         )
                     else:
-                        outputs = export_new_v6_ugx(new_obj, self.filepath, export_loaded_textures=self.export_loaded_textures, export_visual=self.export_visual)
+                        outputs = export_new_v6_ugx(new_obj, self.filepath, **export_options)
                     self.report_texture_exports(outputs)
                 except Exception as exc:
                     self.report({"ERROR"}, str(exc))
@@ -173,7 +181,7 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
             self.report({"ERROR"}, f"Select an imported {ugx_game_name(self.expected_cache_version)} UGX first.")
             return {"CANCELLED"}
         try:
-            outputs = export_ugx_copy(obj, self.filepath, export_loaded_textures=self.export_loaded_textures, export_visual=self.export_visual)
+            outputs = export_ugx_copy(obj, self.filepath, **export_options)
             self.report_texture_exports(outputs)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
@@ -190,6 +198,7 @@ class HWEK_OT_export_hwde_ugx(HWEK_OT_export_ugx):
         layout = self.layout
         layout.prop(self, "export_loaded_textures")
         layout.prop(self, "export_visual")
+        layout.prop(self, "allow_missing_skin_bindings")
         layout.separator()
         column = layout.column()
         column.label(text="Animation compatibility axes")

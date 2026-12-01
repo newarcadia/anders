@@ -13,7 +13,7 @@ from ..ugx.scene_import import import_ugx
 from ..animation.scene import activate_uax_action, assign_uax_action
 from ..animation.loading import finish_pending_uax_action
 from .export import prepare_visual_export
-from .paths import resolve_visual_resource
+from .paths import resolve_visual_resource, visual_model_names
 from .scene import apply_visual_document_edits, load_visual_document, refresh_visual_markers, visual_owner, visual_text
 from .assembly import load_visual_attachments
 from .playback import linked_visual_action
@@ -32,8 +32,10 @@ class HWEK_OT_import_vis(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         try:
             obj = context.object
-            if obj is None or not obj.get('hwek_ugx_source_path'):
-                document = read_visual_document(Path(self.filepath).read_bytes())
+            document = read_visual_document(Path(self.filepath).read_bytes())
+            owner = visual_owner(obj)
+            source = owner.get('hwek_ugx_source_path') if owner is not None else None
+            if not source or not visual_model_names(document.root, source):
                 model = next((node for node in document.root.findall('model') if node.get('name') == document.root.get('defaultmodel')), None)
                 model = model if model is not None else document.root.find('model')
                 reference = model.findtext('./component/asset[@type="Model"]/file', '') if model is not None else ''
@@ -41,7 +43,7 @@ class HWEK_OT_import_vis(bpy.types.Operator, ImportHelper):
                 if path is None:
                     raise UgxError(f'Could not resolve the default VIS model: {reference}')
                 obj = import_ugx(str(path))
-            report = load_visual_document(obj, self.filepath, self.load_animations)
+            report = load_visual_document(obj, self.filepath, self.load_animations, document=document)
             attached = load_visual_attachments(obj, self.load_animations)
             report['imported'] += attached['imported']
             report['issues'].extend(attached['issues'])

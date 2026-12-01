@@ -10,7 +10,7 @@ from ..materials.context import find_ugx_material, ugx_material_cache_version
 from ..ugx.read import parse_ugx
 from ..ugx.scene import ugx_authoring_mesh_objects, ugx_material_context_object, ugx_used_material_slots
 from ..visuals.export import prepare_visual_export
-from .context import ugx_texture_context_path
+from .context import IMAGE_TEXTURE_EXTENSIONS, ugx_texture_context_path
 from .images import can_rebuild_packed_dds, dds_image_bytes
 from .paths import data_root_for
 
@@ -99,9 +99,8 @@ def texture_export_relative_path(image: bpy.types.Image) -> str:
             relative = os.path.join(*parts)
             if os.path.splitext(relative)[1].lower() == ".xpr":
                 return relative
-            if not os.path.splitext(relative)[1]:
-                relative += ".ddx"
-            return os.path.splitext(relative)[0] + ".ddx"
+            stem, extension = os.path.splitext(relative)
+            return (stem if extension.lower() in IMAGE_TEXTURE_EXTENSIONS else relative) + ".ddx"
     source = source or image.get("hwek_ugx_image_path") or image.filepath_raw or image.name
     return os.path.splitext(os.path.basename(str(source)))[0] + ".ddx"
 

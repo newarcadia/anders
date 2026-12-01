@@ -13,8 +13,6 @@ def model_damage_version(owner):
 
 
 def source_damage_version(document, path, fallback):
-    if document.binary:
-        return 6
     tags = {node.tag.casefold() for node in document.root.iter() if isinstance(node.tag, str)}
     if tags & {'intacttofracturedthreshold', 'fracturedtodestructiblethreshold', 'offsetlocaltoattachment'}:
         return 6
@@ -30,7 +28,7 @@ def source_damage_version(document, path, fallback):
         return 6
     # Plain XML using only common actions is valid in either game. Its owner
     # supplies the format until a native source or game-specific field exists.
-    return fallback
+    return 6 if document.binary else fallback
 
 
 def damage_document_version(owner):

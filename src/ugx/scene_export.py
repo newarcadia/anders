@@ -128,6 +128,7 @@ def _export_new_v4_ugx(
     axis_up: str = "Y",
     export_loaded_textures: bool = False,
     export_visual: bool = False,
+    allow_missing_skin_bindings: bool = False,
 ):
     discover_ugx_texture_dependencies(obj, path)
     cached, vertex_buffer, index_buffer, materials, mesh_names, mesh_section_indices = build_new_v4_authoring_chunks(
@@ -223,6 +224,7 @@ def _export_new_v4_ugx(
         model,
         "HWDE v4",
         require_v4_generated_transforms=True,
+        allow_missing_skin_bindings=allow_missing_skin_bindings,
     )
     expected_names = [safe_grx_name(name, "") for name in mesh_names]
     actual_names = model.granny_info.models[0].mesh_names if model.granny_info.models else []
@@ -233,7 +235,7 @@ def _export_new_v4_ugx(
     return write_ugx_with_textures(obj, path, payload, 4, export_loaded_textures, export_visual)
 
 
-def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False):
+def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, allow_missing_skin_bindings=False):
     discover_ugx_texture_dependencies(obj, path)
     armature = ugx_armature_for(obj)
     restore_ugx_model_placement(armature)
@@ -283,7 +285,7 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
         model = parse_ugx_data(path, bytes(payload))
         payload, _ = canonicalize_ugx_skeleton(payload, model)
         model = parse_ugx_data(path, bytes(payload))
-    validate_game_ready_ugx_model(model)
+    validate_game_ready_ugx_model(model, allow_missing_skin_bindings=allow_missing_skin_bindings)
     generated_ecf = EcfFile.parse(payload)
     validate_v6_instanced_index_buffer(
         model,
@@ -299,7 +301,7 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
     return write_ugx_with_textures(obj, path, payload, 6, export_loaded_textures, export_visual)
 
 
-def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, skeleton_resized=False):
+def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, skeleton_resized=False, allow_missing_skin_bindings=False):
     discover_ugx_texture_dependencies(obj, path)
     obj = ugx_export_object_for(obj)
     if obj is None:
@@ -589,7 +591,7 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
                 data = replace_ecf_chunk(data, 0x703, patch_granny_model_name(native, name))
         data = patch_armature_model_placement(data, canonical_model, armature)
         updated_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=None if reordered_bones or skeleton_resized or added_tangents else model)
-        validate_game_ready_ugx_model(updated_model, model)
+        validate_game_ready_ugx_model(updated_model, model, allow_missing_skin_bindings=allow_missing_skin_bindings)
         updated_ecf = EcfFile.parse(bytes(data))
         instance_validator = validate_v4_instanced_index_buffer if updated_model.cache_version == 4 else validate_v6_instanced_index_buffer
         instance_validator(
@@ -636,18 +638,18 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
                 traceback.print_exc()
 
 
-def export_new_v4_ugx(obj, path, axis_forward="Z", axis_up="Y", export_loaded_textures=False, export_visual=False):
+def export_new_v4_ugx(obj, path, axis_forward="Z", axis_up="Y", export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
     discover_ugx_texture_dependencies(obj, path)
     with prepared_shape_key_edits(obj), prepared_vertex_color_edits(obj), prepared_hw1_uv_mappings(obj):
-        return _export_new_v4_ugx(obj, path, axis_forward, axis_up, export_loaded_textures, export_visual)
+        return _export_new_v4_ugx(obj, path, axis_forward, axis_up, export_loaded_textures, export_visual, allow_missing_skin_bindings)
 
 
-def export_new_v6_ugx(obj, path, export_loaded_textures=False, export_visual=False):
+def export_new_v6_ugx(obj, path, export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
     with prepared_shape_key_edits(obj), prepared_vertex_color_edits(obj):
-        return _export_new_v6_ugx(obj, path, export_loaded_textures, export_visual)
+        return _export_new_v6_ugx(obj, path, export_loaded_textures, export_visual, allow_missing_skin_bindings)
 
 
-def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False):
+def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
     with (
         prepared_shape_key_edits(obj),
         prepared_imported_skeleton(obj) as skeleton,
@@ -659,5 +661,5 @@ def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False
         if source is not None and int(source.get("hwek_ugx_cache_version", 0)) == 4:
             discover_ugx_texture_dependencies(source, path)
             with prepared_hw1_uv_mappings(source, imported=True):
-                return _export_ugx_copy(source, path, export_loaded_textures, export_visual, prepared)
-        return _export_ugx_copy(obj, path, export_loaded_textures, export_visual, prepared)
+                return _export_ugx_copy(source, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings)
+        return _export_ugx_copy(obj, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings)

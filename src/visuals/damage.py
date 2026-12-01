@@ -73,7 +73,7 @@ def load_associated_damage(owner, visual=None, visual_path='', names=()):
                     if not reference:
                         continue
                     explicit_reference = True
-                    suffixes = ('.dmg.xmb', '.dmg', '.xml') if model_damage_version(owner) == 6 else ('.dmg', '.xml')
+                    suffixes = ('.dmg.xmb', '.dmg', '.xml') if model_damage_version(owner) == 6 else ('.dmg', '.dmg.xmb', '.xml')
                     found = next((path for suffix in suffixes
                                   if (path := resolve_visual_resource(visual_path, reference, suffix)) is not None), None)
                     if found is not None:
