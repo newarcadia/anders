@@ -161,7 +161,6 @@ def convert_material(context, obj, material, version, resolution, resource):
         if socket is None:
             raise UgxError(f'Material {material.name}: the target shader has no {usage} input.')
         image = image_for_signal(context, obj, material, shader, socket, signal, usage, resolution, uv)
-        image.filepath_raw = ''
         for key in list(image.keys()):
             if str(key).startswith('hwek_ugx_'):
                 del image[key]
@@ -176,6 +175,7 @@ def convert_material(context, obj, material, version, resolution, resource):
             image.pixels.foreach_set(pixels)
             image.update()
         image.pack()
+        image.filepath_raw = ''
         if version == 6:
             offset = {'diffuse': 0, 'normal': 1, 'packedmask': 2, 'specular': 3, 'emissive': 5}[usage]
             prop = hw2_parameter_property(material, 'PSCBData', offset)

@@ -32,6 +32,7 @@ def validate_granny_model_contract(
     game_label: str,
     *,
     require_v4_generated_transforms: bool = False,
+    allow_missing_skin_bindings: bool = False,
     source_model: Optional[UgxModel] = None,
 ):
     granny = model.granny_info
@@ -81,18 +82,19 @@ def validate_granny_model_contract(
         unknown = sorted(binding_names - cached_bone_names - source_unknown)
         if unknown:
             raise UgxError(f"{game_label} UGX Granny mesh {mesh_name!r} binds unknown bone(s): {unknown[:8]}")
-    required_names = {
-        model.bones[index].name
-        for index in selected_section_required_bone_indices(model, range(len(model.sections)))
-    }
-    missing = sorted(required_names - all_binding_names)
-    if missing and source_model is not None and model.cache_version == 6:
-        source_bindings = {binding.bone_name for mesh in source_meshes if mesh for binding in mesh.bone_bindings}
-        source_required = {source_model.bones[index].name
-                           for index in selected_section_required_bone_indices(source_model, range(len(source_model.sections)))}
-        missing = sorted(set(missing) - (source_required - source_bindings))
-    if missing:
-        raise UgxError(f"{game_label} UGX Granny meshes are missing skin binding(s): {missing[:8]}")
+    if not allow_missing_skin_bindings:
+        required_names = {
+            model.bones[index].name
+            for index in selected_section_required_bone_indices(model, range(len(model.sections)))
+        }
+        missing = sorted(required_names - all_binding_names)
+        if missing and source_model is not None and model.cache_version == 6:
+            source_bindings = {binding.bone_name for mesh in source_meshes if mesh for binding in mesh.bone_bindings}
+            source_required = {source_model.bones[index].name
+                               for index in selected_section_required_bone_indices(source_model, range(len(source_model.sections)))}
+            missing = sorted(set(missing) - (source_required - source_bindings))
+        if missing:
+            raise UgxError(f"{game_label} UGX Granny meshes are missing skin binding(s): {missing[:8]}")
     for accessory_index, accessory in enumerate(model.accessories):
         if model.cache_version == 6 and accessory.bone_count == 0:
             # HW2 mesh accessories can use the model's shared skeleton.
@@ -111,7 +113,7 @@ def validate_granny_model_contract(
             )
 
 
-def validate_game_ready_ugx_model(model: UgxModel, source_model: Optional[UgxModel] = None):
+def validate_game_ready_ugx_model(model: UgxModel, source_model: Optional[UgxModel] = None, *, allow_missing_skin_bindings=False):
     empty_source = source_model is not None and not source_model.sections and not model.sections
     if not model.sections and not empty_source:
         raise UgxError("UGX export produced no sections.")
@@ -191,7 +193,7 @@ def validate_game_ready_ugx_model(model: UgxModel, source_model: Optional[UgxMod
             )
             if remap_length == 0 and remap_offset != PACKED_NULL_OFFSET_64:
                 raise UgxError(f"HW2 UGX v6 section {index} has a noncanonical empty bone-remap pointer.")
-        validate_granny_model_contract(model, "HW2", source_model=source_model)
+        validate_granny_model_contract(model, "HW2", source_model=source_model, allow_missing_skin_bindings=allow_missing_skin_bindings)
     for index, section in enumerate(model.sections):
         label = f"UGX section {index}"
         if section.vertex_stride <= 0 or section.vertex_buffer_size <= 0:

@@ -230,11 +230,12 @@ def synchronize_visual_documents():
     return 0.5
 
 
-def load_visual_document(obj, path, animations=True):
+def load_visual_document(obj, path, animations=True, *, document=None):
     owner = visual_owner(obj)
     if owner is None:
         raise UgxError('Select a model or armature before loading its VIS.')
-    document = read_visual_document(Path(path).read_bytes())
+    if document is None:
+        document = read_visual_document(Path(path).read_bytes())
     source = str(owner.get('hwek_ugx_source_path', obj.get('hwek_ugx_source_path', '')))
     names = visual_model_names(document.root, source) if source else []
     if not names:

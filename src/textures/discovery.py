@@ -18,8 +18,11 @@ def texture_path_variants(path: str) -> List[str]:
     normalized = path.replace("\\", "/").lstrip("/")
     if not normalized:
         return []
-    root, ext = os.path.splitext(normalized)
-    return [normalized] if ext else [root + extension for extension in IMAGE_TEXTURE_EXTENSIONS]
+    ext = os.path.splitext(normalized)[1]
+    if ext.lower() in IMAGE_TEXTURE_EXTENSIONS:
+        return [normalized]
+    variants = [normalized + extension for extension in IMAGE_TEXTURE_EXTENSIONS]
+    return [normalized, *variants] if ext else variants
 
 
 def relaxed_texture_lookup_key(path: str) -> str:

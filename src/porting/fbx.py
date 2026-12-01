@@ -56,7 +56,7 @@ def selected_models(context, batch):
     return result
 
 
-def export_models(context, path, version, resolution=2048, batch=False, visual=True, limit_weights=True):
+def export_models(context, path, version, resolution=2048, batch=False, visual=True, limit_weights=True, allow_missing_skin_bindings=False):
     if context.object is not None and context.object.mode != 'OBJECT':
         raise UgxError('Switch to Object Mode before converting FBX models.')
     models = selected_models(context, batch)
@@ -192,10 +192,9 @@ def export_models(context, path, version, resolution=2048, batch=False, visual=T
                 model_path = folder / (candidate + '.ugx')
                 final_folder = destination.parent / candidate if batch else destination.parent
                 final_model = final_folder / model_path.name
-                if version == 4:
-                    textures = export_new_v4_ugx(target, str(model_path), export_loaded_textures=True)
-                else:
-                    textures = export_new_v6_ugx(target, str(model_path), export_loaded_textures=True)
+                export_model = export_new_v4_ugx if version == 4 else export_new_v6_ugx
+                textures = export_model(target, str(model_path), export_loaded_textures=True,
+                                        allow_missing_skin_bindings=allow_missing_skin_bindings)
                 staged_outputs.append((model_path, final_model))
                 staged_texture_root = Path(ugx_texture_export_root(str(model_path), version))
                 final_texture_root = Path(ugx_texture_export_root(str(final_model), version))
@@ -268,6 +267,9 @@ class HWEK_OT_import_fbx(bpy.types.Operator, ImportHelper):
                             continue
                         filename = Path(image.filepath.replace('\\', '/')).name.casefold()
                         matches = files.get(filename, [])
+                        if not matches:
+                            stem = os.path.splitext(filename)[0]
+                            matches = files.get(stem + '.tif', []) + files.get(stem + '.tiff', [])
                         if len(matches) > 1:
                             raise UgxError(f'Texture {filename} is ambiguous in the selected folder. Keep matching FBX texture paths.')
                         if len(matches) == 1:
@@ -298,6 +300,7 @@ class HWEK_OT_export_fbx_ugx(bpy.types.Operator, ExportHelper):
     resolution: IntProperty(name='Material Bake Size', default=2048, min=64, max=8192)
     batch: BoolProperty(name='Batch Export', description='Export each armature or static mesh into its own folder', default=False)
     visual: BoolProperty(name='Export VIS', default=True)
+    allow_missing_skin_bindings: BoolProperty(name='Allow Missing Skin Bindings', default=False)
     limit_weights: BoolProperty(name='Limit Weights to Four', description='Keep the four strongest bone weights and normalize them on export copies', default=True)
     send_to_project: BoolProperty(name='Add to Forge Project', description='Create placeable HW1 scenery in the project selected in preferences', default=False)
 
@@ -311,7 +314,8 @@ class HWEK_OT_export_fbx_ugx(bpy.types.Operator, ExportHelper):
                 if not preferences.project_file or not Path(bpy.path.abspath(preferences.project_file)).is_file():
                     raise UgxError('Select a Halo Wars project in Anders preferences.')
                 tool_command('forge.exe', [])
-            outputs = export_models(context, self.filepath, int(self.version), self.resolution, self.batch, self.visual, self.limit_weights)
+            outputs = export_models(context, self.filepath, int(self.version), self.resolution, self.batch, self.visual, self.limit_weights,
+                                    self.allow_missing_skin_bindings)
             if self.send_to_project:
                 from ..toolkit import add_models_to_project
                 add_models_to_project(outputs)
