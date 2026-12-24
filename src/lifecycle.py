@@ -8,6 +8,7 @@ MODULE_ORDER = (
     'ugx.tree_bounds',
     'formats.granny',
     'formats.granny_layout',
+    'formats.track_masks',
     'formats.xbox_granny',
     'animation.binding',
     'animation.curves',
