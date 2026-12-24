@@ -31,6 +31,10 @@ class HWEK_OT_import_ugx(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         try:
             obj = import_ugx(self.filepath, self.expected_cache_version)
+            errors = {mat[key] for mat in obj.data.materials if mat for key in mat.keys()
+                      if key.startswith("hwek_ugx_texture_") and key.endswith("_load_error")}
+            if errors:
+                self.report({'WARNING'}, f"Could not load {len(errors)} texture(s). " + sorted(errors)[0])
             if self.load_visual or self.load_animations:
                 report = load_ugx_visual(obj, self.load_animations) if self.load_visual else load_visual_animations(obj)
                 if self.load_visual:
