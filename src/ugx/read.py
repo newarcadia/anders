@@ -30,6 +30,7 @@ from ..formats.ecf import (
 )
 from ..formats.granny import parse_granny_info, repair_granny_model_binding_overlap
 from ..formats.granny_layout import validate_granny_layout
+from ..formats.track_masks import BoneMasks
 from ..materials.data import (
     Material,
     V4_MATERIAL_MAP_USAGES,
@@ -746,6 +747,10 @@ def parse_ugx_data(path: str, data: bytes, reuse_geometry_from=None) -> UgxModel
     if granny_data is not None:
         validate_granny_layout(granny_data)
     granny_info = parse_granny_info(granny_data)
+    if granny_info.bones and b'TrackMask' in granny_data:
+        masks = BoneMasks(granny_data)
+        for index, bone in enumerate(granny_info.bones):
+            bone.track_masks = masks.read(index)
     return UgxModel(os.path.abspath(path), data, cache_version, sections, bones, materials, cached_bounds, accessories, granny_info)
 
 

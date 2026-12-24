@@ -1,6 +1,6 @@
 """Register Blender classes, menus, handlers and session caches."""
 
-from bpy.props import BoolProperty, EnumProperty, FloatVectorProperty, IntProperty, PointerProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 import bpy
 import os
 from .animation.operators import HWEK_OT_export_uax, HWEK_OT_import_uax
@@ -59,7 +59,8 @@ from .ugx.operators import (
     HWEK_OT_import_hwde_ugx,
     HWEK_OT_import_ugx,
 )
-from .ui.panels import HWEK_PT_ugx_object, HWEK_PT_uax_action, HWEK_PT_uax_placement
+from .formats.track_masks import MASKS
+from .ui.panels import HWEK_PT_track_masks, HWEK_PT_ugx_object, HWEK_PT_uax_action, HWEK_PT_uax_placement
 from .ui.preferences import HWEK_AddonPreferences
 from .porting.fbx import HWEK_OT_import_fbx, HWEK_OT_export_fbx_ugx, HWEK_PT_fbx
 from .toolkit import HWEK_OT_enable_terrain_tools, restore_terrain_tools, disable_terrain_tools
@@ -134,6 +135,7 @@ classes = (
     HWEK_OT_validate_ugx_material,
     HWEK_OT_repair_ugx_texture_links,
     HWEK_OT_bake_ugx_texture_input,
+    HWEK_PT_track_masks,
     HWEK_PT_ugx_object,
     HWEK_PT_uax_action,
     HWEK_PT_uax_placement,
@@ -188,6 +190,12 @@ def reset_session_caches_on_load(_unused):
 
 
 def register():
+    for prop, label in MASKS.values():
+        setattr(bpy.types.Bone, prop, FloatProperty(
+            name=label, soft_min=0.0, soft_max=1.0, options=set()))
+        setattr(bpy.types.Bone, prop + '_override', BoolProperty(
+            name=label, description="Write an explicit weight instead of inheriting from the parent",
+            options=set()))
     remove_stale_anders_menus()
     unregister_legacy_panel()
     clear_session_caches()
@@ -320,6 +328,10 @@ def register():
 
 
 def unregister(keep_node_types=False):
+    for prop, _ in MASKS.values():
+        for key in (prop, prop + '_override'):
+            if hasattr(bpy.types.Bone, key):
+                delattr(bpy.types.Bone, key)
     disable_terrain_tools()
     if synchronize_visual_playback in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(synchronize_visual_playback)
