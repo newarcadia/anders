@@ -3,6 +3,7 @@
 import bpy
 import hashlib
 import json
+import os
 from ..textures.context import texture_usage_is_non_color
 from ..textures.discovery import resolve_texture_path
 from ..textures.images import image_from_ddx, image_rgba_bytes, missing_texture_image
@@ -14,7 +15,7 @@ from .sockets import active_ugx_material_shader
 from .properties import apply_ufx_material_metadata, apply_v4_material_metadata
 from .uv import ugx_texture_vector
 
-__all__ = ('hw_shader_scalar_channel', 'replicated_texture_channel', 'link_texture_to_hw_shader', 'link_material_texture', 'repair_ugx_material_texture_links', 'attach_material_textures')
+__all__ = ('hw_shader_scalar_channel', 'replicated_texture_channel', 'link_texture_to_hw_shader', 'link_material_texture', 'repair_ugx_material_texture_links', 'attach_material_textures', 'load_material_texture')
 
 def hw_shader_scalar_channel(usage: str, cache_version: int) -> str:
     if cache_version == 6:
@@ -218,6 +219,19 @@ def repair_ugx_material_texture_links(mat: bpy.types.Material):
     return repaired, skipped
 
 
+def load_material_texture(mat, path, usage, non_color, *, pack_preview=False):
+    """Keep automatic texture discovery from aborting an otherwise valid model import."""
+    key = f"hwek_ugx_texture_{usage}_load_error"
+    try:
+        image = image_from_ddx(path, non_color, pack_preview=pack_preview)
+    except (OSError, RuntimeError, ValueError) as exc:
+        mat[key] = f"{os.path.basename(path)}: {exc}"
+        return None
+    if key in mat:
+        del mat[key]
+    return image
+
+
 def attach_material_textures(mat: bpy.types.Material, material: Material, source_path: str, cache_version: int):
     loaded = []
     shader_node = create_hw_shader_node(mat, cache_version)
@@ -228,18 +242,17 @@ def attach_material_textures(mat: bpy.types.Material, material: Material, source
         if not usage or not texture_path:
             continue
         resolved = resolve_texture_path(source_path, texture_path)
-        if not resolved:
-            if disabled_texture_path(texture_path):
-                mat[f"hwek_ugx_texture_{usage}_disabled"] = texture_path
-                continue
+        if not resolved and disabled_texture_path(texture_path):
+            mat[f"hwek_ugx_texture_{usage}_disabled"] = texture_path
+            continue
+        image = None
+        if resolved:
+            image = load_material_texture(mat, resolved, usage, texture_usage_is_non_color(usage, cache_version))
+        if image is None:
+            # Keep the source slot connected even if its file exists but cannot be decoded.
+            resolved = ""
             image = missing_texture_image(texture_path, usage)
             mat[f"hwek_ugx_texture_{usage}_missing"] = texture_path
-        else:
-            try:
-                image = image_from_ddx(resolved, texture_usage_is_non_color(usage, cache_version), pack_preview=False)
-            except Exception as exc:
-                mat[f"hwek_ugx_texture_{usage}_load_error"] = str(exc)
-                continue
         image["hwek_ugx_texture_path"] = texture_path
         if resolved:
             mat[f"hwek_ugx_texture_{usage}_file"] = resolved

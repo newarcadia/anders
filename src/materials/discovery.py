@@ -10,14 +10,13 @@ from ..textures.context import (
     replacement_texture_path_for_image,
 )
 from ..textures.discovery import discovered_texture_usage, texture_set_stem, resolve_texture_path
-from ..textures.images import image_from_ddx
 from ..textures.paths import disabled_texture_path
 from ..ugx.scene import ugx_authoring_mesh_objects, ugx_used_material_slots
 from .bindings import ugx_image_node_from_socket
 from .context import is_ugx_material, ugx_material_cache_version
 from .data import hw_shader_socket_name, v4_material_usage
 from .sockets import active_ugx_material_shader
-from .textures import link_material_texture
+from .textures import link_material_texture, load_material_texture
 from .uv import arrange_ugx_material_nodes, connect_hw1_texture_coordinates
 
 __all__ = ('discover_material_textures', 'discover_ugx_texture_dependencies')
@@ -35,6 +34,9 @@ def _discover_hw1_normal_texture(mat, shader, slots, source_path):
     resolved = resolve_texture_path(source_path, companion)
     if not resolved:
         return 0
+    image = load_material_texture(mat, resolved, 'normal', True)
+    if image is None:
+        return 0
     if normal is None:
         normal = dict(usage='normal', path='')
         slots.append(normal)
@@ -42,7 +44,6 @@ def _discover_hw1_normal_texture(mat, shader, slots, source_path):
         if name in diffuse:
             normal[name] = diffuse[name]
     index = slots.index(normal)
-    image = image_from_ddx(resolved, True, pack_preview=False)
     target = companion.replace('/', '\\')
     image['hwek_ugx_texture_path'] = target
     link_material_texture(mat, 'normal', image, index, target, f"UV{int(normal.get('channel', 0))}",
@@ -99,7 +100,9 @@ def discover_material_textures(mat: bpy.types.Material, directory: str, source_p
         if len(stems) != 1:
             continue
         path = min(matches, key=lambda path: (IMAGE_TEXTURE_EXTENSIONS.index(os.path.splitext(path)[1].lower()), path.lower()))
-        image = image_from_ddx(path, texture_usage_is_non_color(usage, version))
+        image = load_material_texture(mat, path, usage, texture_usage_is_non_color(usage, version), pack_preview=True)
+        if image is None:
+            continue
         target = replacement_texture_path_for_image(source_path, original, image)
         image["hwek_ugx_texture_path"] = target
         if node is None:

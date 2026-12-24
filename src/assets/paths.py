@@ -1,4 +1,5 @@
 """Resolve mod files before inherited extracted game files."""
+import os
 from pathlib import Path
 from ..textures.paths import art_root_for, data_root_for
 from ..ui.preferences import configured_asset_directory
@@ -13,8 +14,12 @@ def extracted_art_roots(folder):
     roots = [folder / 'art']
     archives = ('root_update', 'root', 'scenarioshared')
     roots.extend(folder / archive / 'art' for archive in archives)
-    if folder.is_dir():
-        roots.extend(item / 'art' for item in sorted(folder.iterdir()) if item.is_dir() and item.name not in archives)
+    # Sibling archives are optional and their parent may not be listable.
+    try:
+        siblings = sorted(folder.iterdir())
+    except (PermissionError, FileNotFoundError, NotADirectoryError):
+        return roots
+    roots.extend(item / 'art' for item in siblings if item.name not in archives and os.path.isdir(item))
     return roots
 
 
@@ -32,4 +37,4 @@ def asset_resource_roots(path):
         else:
             base = Path(folder)
             roots.append(base if base.name.casefold() == 'data' else base / 'data')
-    return list(dict.fromkeys(root for root in roots if root.is_dir()))
+    return [root for root in dict.fromkeys(roots) if os.path.isdir(root)]
