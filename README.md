@@ -1,4 +1,4 @@
-![Anders: Halo Wars Tools for Blender](assets/branding/anders-social.png)
+![Anders: Halo Wars Tools for Blender](assets/branding/anders-wireframe.png)
 
 **Anders** is New Arcadia’s Halo Wars addon for Blender.
 
