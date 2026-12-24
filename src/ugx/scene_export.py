@@ -71,7 +71,8 @@ from .mesh_bounds import patch_edited_mesh_bounds
 from .tree_bounds import patch_tree_bounds
 from .naming import section_mesh_indices
 from .mesh import mesh_has_any_split_uv, mesh_has_split_colors, collect_vertex_color_materials
-from .metadata import ugx_source_bytes_for_export
+from .metadata import ugx_export_source
+from .data import ugx_game_name
 from .patch import (
     mesh_positions_changed,
     patch_bone_bounds,
@@ -129,6 +130,7 @@ def _export_new_v4_ugx(
     export_loaded_textures: bool = False,
     export_visual: bool = False,
     allow_missing_skin_bindings: bool = False,
+    xbox360=False,
 ):
     discover_ugx_texture_dependencies(obj, path)
     cached, vertex_buffer, index_buffer, materials, mesh_names, mesh_section_indices = build_new_v4_authoring_chunks(
@@ -232,7 +234,7 @@ def _export_new_v4_ugx(
         raise UgxError("New v4 UGX export did not preserve its armature mesh bindings.")
     if model.granny_info.models[0].name != model_name:
         raise UgxError("New v4 UGX did not preserve its animation model name.")
-    return write_ugx_with_textures(obj, path, payload, 4, export_loaded_textures, export_visual)
+    return write_ugx_with_textures(obj, path, payload, 4, export_loaded_textures, export_visual, xbox360)
 
 
 def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, allow_missing_skin_bindings=False):
@@ -301,7 +303,7 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
     return write_ugx_with_textures(obj, path, payload, 6, export_loaded_textures, export_visual)
 
 
-def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, skeleton_resized=False, allow_missing_skin_bindings=False):
+def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: bool = False, export_visual: bool = False, skeleton_resized=False, allow_missing_skin_bindings=False, xbox360=None):
     discover_ugx_texture_dependencies(obj, path)
     obj = ugx_export_object_for(obj)
     if obj is None:
@@ -317,7 +319,9 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
     bpy.context.view_layer.update()
     source_path = obj.get("hwek_ugx_source_path")
     metadata_objects = ugx_lod_sibling_objects_for(obj)
-    original, source_mode = ugx_source_bytes_for_export(obj)
+    original, source_mode, native = ugx_export_source(obj)
+    if xbox360 is None:
+        xbox360 = bool(obj.get("hwek_ugx_xbox360"))
     data = bytearray(original)
     model = parse_ugx_data(source_path, bytes(original))
     if source_mode == "rebased_source":
@@ -601,7 +605,9 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
         )
 
         refresh_changed_ecf_adlers(data, original)
-        texture_outputs = write_ugx_with_textures(obj, path, data, updated_model.cache_version, export_loaded_textures, export_visual)
+        texture_outputs = write_ugx_with_textures(
+            obj, path, data, updated_model.cache_version, export_loaded_textures, export_visual,
+            xbox360, native if data == original else None)
         # Shape keys bake derived geometry. V4 topology rebuilds reorder output
         # vertices without remapping editable source IDs. Both retain the source
         # template, artist basis and bone identities for subsequent edits.
@@ -625,6 +631,10 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
             elif topology_unchanged:
                 for item in lod_objects:
                     refresh_exported_mesh_basis(item, updated_model)
+        if not retain_source_basis and updated_model.cache_version == 4:
+            for item in metadata_objects:
+                item["hwek_ugx_xbox360"] = bool(xbox360)
+                item["hwek_ugx_game"] = "Halo Wars (Xbox 360)" if xbox360 else ugx_game_name(4)
         return texture_outputs
     finally:
         remove_export_proxy(proxy)
@@ -638,10 +648,10 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
                 traceback.print_exc()
 
 
-def export_new_v4_ugx(obj, path, axis_forward="Z", axis_up="Y", export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
+def export_new_v4_ugx(obj, path, axis_forward="Z", axis_up="Y", export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False, xbox360=False):
     discover_ugx_texture_dependencies(obj, path)
     with prepared_shape_key_edits(obj), prepared_vertex_color_edits(obj), prepared_hw1_uv_mappings(obj):
-        return _export_new_v4_ugx(obj, path, axis_forward, axis_up, export_loaded_textures, export_visual, allow_missing_skin_bindings)
+        return _export_new_v4_ugx(obj, path, axis_forward, axis_up, export_loaded_textures, export_visual, allow_missing_skin_bindings, xbox360)
 
 
 def export_new_v6_ugx(obj, path, export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
@@ -649,7 +659,7 @@ def export_new_v6_ugx(obj, path, export_loaded_textures=False, export_visual=Fal
         return _export_new_v6_ugx(obj, path, export_loaded_textures, export_visual, allow_missing_skin_bindings)
 
 
-def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False):
+def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False, allow_missing_skin_bindings=False, xbox360=None):
     with (
         prepared_shape_key_edits(obj),
         prepared_imported_skeleton(obj) as skeleton,
@@ -661,5 +671,5 @@ def export_ugx_copy(obj, path, export_loaded_textures=False, export_visual=False
         if source is not None and int(source.get("hwek_ugx_cache_version", 0)) == 4:
             discover_ugx_texture_dependencies(source, path)
             with prepared_hw1_uv_mappings(source, imported=True):
-                return _export_ugx_copy(source, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings)
-        return _export_ugx_copy(obj, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings)
+                return _export_ugx_copy(source, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings, xbox360)
+        return _export_ugx_copy(obj, path, export_loaded_textures, export_visual, prepared, allow_missing_skin_bindings, xbox360)

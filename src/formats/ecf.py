@@ -107,13 +107,13 @@ UGX_ECF_CHUNK_LAYOUT = {
 }
 
 
-def build_ecf_file(chunks: List[Tuple[int, bytes]], file_id: int = UGX_FILE_ID) -> bytes:
+def build_ecf_file(chunks: List[Tuple[int, bytes]], file_id: int = UGX_FILE_ID, *, layout=UGX_ECF_CHUNK_LAYOUT) -> bytes:
     header_size = 32
     record_size = 24
     payload_offset = header_size + len(chunks) * record_size
     records = []
     for chunk_id, payload in chunks:
-        alignment_log2, resource_flags = UGX_ECF_CHUNK_LAYOUT.get(chunk_id, (2, 0))
+        alignment_log2, resource_flags = layout.get(chunk_id, (2, 0))
         alignment = 1 << alignment_log2
         payload_offset = (payload_offset + alignment - 1) & ~(alignment - 1)
         records.append((chunk_id, payload_offset, payload, alignment_log2, resource_flags))

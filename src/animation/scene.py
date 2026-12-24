@@ -1099,7 +1099,7 @@ def set_uax_action_metadata(
 ):
     set_uax_action_fake_user(action)
     action["hwek_uax_source_path"] = uax.path
-    action["hwek_uax_source_sha256"] = hashlib.sha256(uax.original_bytes).hexdigest()
+    action["hwek_uax_source_sha256"] = hashlib.sha256(uax.xbox_source or uax.original_bytes).hexdigest()
     action["hwek_uax_duration"] = animation.duration
     action["hwek_uax_time_step"] = animation.time_step
     action["hwek_uax_oversampling"] = animation.oversampling
@@ -1384,7 +1384,9 @@ def import_uax(
             action.use_cyclic = bool(looping)
         action["hwek_uax_source_animation_name"] = animation.name
         action["hwek_uax_source_animation_index"] = animation_index
-        action["hwek_uax_source_snapshot"] = zlib.compress(uax.original_bytes).hex()
+        action["hwek_uax_source_snapshot"] = zlib.compress(uax.xbox_source or uax.original_bytes).hex()
+        if uax.xbox_source:
+            action["hwek_uax_xbox360"] = True
         action['hwek_uax_signature_version'] = 2
         curve_signatures = [(curve, uax_fcurve_signature(curve)) for curve in uax_iter_action_fcurves(action)]
         action["hwek_uax_import_action_signature"] = uax_action_signature(action, curve_signatures)

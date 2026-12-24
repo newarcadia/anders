@@ -170,6 +170,7 @@ class UgxModel:
     cached_bounds: CachedBounds = field(default_factory=CachedBounds)
     accessories: List[Accessory] = field(default_factory=list)
     granny_info: GrannyInfo = field(default_factory=GrannyInfo)
+    xbox360: bool = False
 
 
 def ugx_game_name(cache_version: int) -> str:

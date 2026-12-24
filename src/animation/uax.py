@@ -6,7 +6,8 @@ from typing import List
 import os
 import struct
 from ..errors import UgxError
-from ..formats.ecf import EcfFile, UAX_FILE_ID
+from ..formats.ecf import EcfFile, UAX_FILE_ID, build_ecf_file
+from ..formats.xbox_granny import convert_granny, is_xbox_granny
 from ..formats.granny_layout import validate_granny_layout
 from ..formats.granny import (
     GRX_MEMBER_INLINE,
@@ -23,7 +24,7 @@ from ..formats.granny import (
     write_grx_array_header,
 )
 
-__all__ = ('UAX_GRANNY_CHUNK', 'UaxFile', 'UAX_CURVE_TYPE_NAME', 'UAX_CURVE_TYPE_NAMES', 'UAX_CURVE_SCHEMA_DEFS', 'write_uax_float_curve', 'parse_uax_data', 'parse_uax')
+__all__ = ('UAX_GRANNY_CHUNK', 'UaxFile', 'UAX_CURVE_TYPE_NAME', 'UAX_CURVE_TYPE_NAMES', 'UAX_CURVE_SCHEMA_DEFS', 'write_uax_float_curve', 'convert_uax', 'parse_uax_data', 'parse_uax')
 
 UAX_GRANNY_CHUNK = 0x700
 
@@ -33,6 +34,7 @@ class UaxFile:
     path: str
     original_bytes: bytes
     granny_info: GrannyInfo
+    xbox_source: bytes = b""
 
 
 UAX_CURVE_TYPE_NAME = "CurveDataHeader_DaK32fC32f"
@@ -87,6 +89,12 @@ def write_uax_float_curve(writer: GrxWriter, knots: List[float], controls: List[
     return curve_offset
 
 
+def convert_uax(ecf: EcfFile, *, to_xbox=False) -> bytes:
+    chunks = [(key, convert_granny(chunk.data, to_xbox=to_xbox) if key == UAX_GRANNY_CHUNK else chunk.data)
+              for key, chunk in ecf.chunks.items()]
+    return build_ecf_file(chunks, UAX_FILE_ID)
+
+
 def parse_uax_data(path: str, data: bytes, decode_animation_curves=True) -> UaxFile:
     ecf = EcfFile.parse(data)
     if ecf.file_id != UAX_FILE_ID:
@@ -94,6 +102,11 @@ def parse_uax_data(path: str, data: bytes, decode_animation_curves=True) -> UaxF
     granny = ecf.chunks.get(UAX_GRANNY_CHUNK)
     if not granny:
         raise UgxError("UAX is missing Granny animation chunk 0x700.")
+    if is_xbox_granny(granny.data):
+        normalized = convert_uax(ecf)
+        result = parse_uax_data(path, normalized, decode_animation_curves)
+        result.xbox_source = data
+        return result
     if len(granny.data) < 148:
         raise UgxError("UAX Granny file-info record is truncated.")
     if grx_cstring(granny.data, grx_u64(granny.data, 16)).lower() != 'gr2ugx':

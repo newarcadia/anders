@@ -105,7 +105,7 @@ def texture_export_relative_path(image: bpy.types.Image) -> str:
     return os.path.splitext(os.path.basename(str(source)))[0] + ".ddx"
 
 
-def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str) -> List[Tuple[str, bytes]]:
+def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str, *, xbox360=None) -> List[Tuple[str, bytes]]:
     textures = {}
     source_cache = {}
     encoded_cache = {}
@@ -116,7 +116,7 @@ def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str) ->
         output_path = os.path.join(directory, texture_export_relative_path(image))
         # Game resource paths are case-insensitive, including exports on Linux.
         key = os.path.normcase(os.path.abspath(output_path)).casefold()
-        encoded = dds_image_bytes(image, allow_packed_preview=image in recoveries,
+        encoded = dds_image_bytes(image, xbox360=xbox360, allow_packed_preview=image in recoveries,
                                   source_cache=source_cache, encoded_cache=encoded_cache)
         previous = textures.get(key)
         if previous is not None:
@@ -130,9 +130,20 @@ def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str) ->
     return [(path, encoded) for path, encoded, _ in textures.values()]
 
 
-def write_ugx_with_textures(obj, path, payload, cache_version, export_loaded_textures, export_visual=False):
-    textures = prepare_loaded_ugx_texture_exports(obj, ugx_texture_export_root(path, cache_version)) if export_loaded_textures else []
-    visual = prepare_visual_export(obj, os.path.splitext(path)[0] + '.vis', model_path=path, binary=cache_version == 6) if export_visual else []
+def write_ugx_with_textures(obj, path, payload, cache_version, export_loaded_textures, export_visual=False, xbox360=None, native=None):
+    if xbox360 is None:
+        xbox360 = cache_version == 4 and obj.get("hwek_ugx_xbox360", False)
+    if xbox360:
+        from ..ugx.xbox import convert_ugx
+        payload = native or convert_ugx(bytes(payload), to_xbox=True)
+    textures = []
+    if export_loaded_textures:
+        root = ugx_texture_export_root(path, cache_version)
+        textures = prepare_loaded_ugx_texture_exports(obj, root, xbox360=xbox360)
+    visual = []
+    if export_visual:
+        visual = prepare_visual_export(obj, os.path.splitext(path)[0] + '.vis', model_path=path,
+                                       binary=cache_version == 6, xbox360=xbox360)
     write_ugx_export_files([(path, bytes(payload))] + textures + visual)
     return [texture_path for texture_path, _ in textures]
 

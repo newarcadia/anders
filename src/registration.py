@@ -54,6 +54,7 @@ from .ugx.operators import (
     HWEK_OT_adopt_ugx_mesh,
     HWEK_OT_export_hw2_ugx,
     HWEK_OT_export_hwde_ugx,
+    HWEK_OT_export_xbox360_ugx,
     HWEK_OT_export_ugx,
     HWEK_OT_import_hw2_ugx,
     HWEK_OT_import_hwde_ugx,
@@ -85,7 +86,7 @@ def menu_import(self, context):
     self.layout.operator(HWEK_OT_import_fbx.bl_idname, text='FBX for Halo Wars')
     self.layout.operator(HWEK_OT_load_damage.bl_idname, text='Halo Wars Damage Template (DMG)')
     self.layout.operator(HWEK_OT_import_vis.bl_idname, text='Halo Wars Visual (VIS)')
-    self.layout.operator(HWEK_OT_import_hwde_ugx.bl_idname, text="Halo Wars: Definitive Edition UGX (v4)")
+    self.layout.operator(HWEK_OT_import_hwde_ugx.bl_idname, text="Halo Wars: Xbox 360 / Definitive Edition UGX (v4)")
     self.layout.operator(HWEK_OT_import_hw2_ugx.bl_idname, text="Halo Wars 2 UGX (v6)")
     self.layout.operator(HWEK_OT_import_uax.bl_idname, text="Halo Wars UAX Animation")
     self.layout.operator(HWEK_OT_import_ugx_texture.bl_idname, text="Halo Wars Texture (DDX, DDS, Images)")
@@ -93,8 +94,10 @@ def menu_import(self, context):
 
 def menu_export(self, context):
     self.layout.operator(HWEK_OT_export_vis.bl_idname, text='Halo Wars Visual (VIS)')
+    self.layout.operator(HWEK_OT_export_xbox360_ugx.bl_idname, text="Halo Wars: Xbox 360 UGX")
     self.layout.operator(HWEK_OT_export_hwde_ugx.bl_idname, text="Halo Wars: Definitive Edition UGX (v4)")
     self.layout.operator(HWEK_OT_export_hw2_ugx.bl_idname, text="Halo Wars 2 UGX (v6)")
+    self.layout.operator(HWEK_OT_export_ugx_texture.bl_idname, text="Halo Wars Texture (DDX, DDS)")
     self.layout.operator(HWEK_OT_export_uax.bl_idname, text="Halo Wars Animation UAX")
 
 
@@ -119,6 +122,7 @@ classes = (
     HWEK_OT_export_uax,
     HWEK_OT_export_ugx,
     HWEK_OT_export_hwde_ugx,
+    HWEK_OT_export_xbox360_ugx,
     HWEK_OT_export_hw2_ugx,
     HWEK_OT_adopt_ugx_mesh,
     HWEK_OT_assign_ugx_material_data,

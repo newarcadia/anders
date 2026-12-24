@@ -63,8 +63,17 @@ class HWEK_OT_export_uax(bpy.types.Operator, ExportHelper):
     filename_ext = ".uax"
     filter_glob: StringProperty(default="*.uax", options={"HIDDEN"})
 
+    xbox360: BoolProperty(name="Xbox 360", description="Use 32-bit big-endian Xbox 360 animation data")
+
+    def invoke(self, context, event):
+        rig = uax_context_armature(context)
+        action = getattr(getattr(rig, "animation_data", None), "action", None)
+        self.xbox360 = bool(action and action.get("hwek_uax_xbox360"))
+        return ExportHelper.invoke(self, context, event)
+
     def draw(self, context):
         layout = self.layout
+        layout.prop(self, "xbox360")
         layout.label(text="Animation axes in Blender")
         row = layout.row(align=True)
         row.prop(self, "axis_forward", text="Forward")
@@ -91,6 +100,7 @@ class HWEK_OT_export_uax(bpy.types.Operator, ExportHelper):
                 self.filepath,
                 self.axis_forward,
                 self.axis_up,
+                xbox360=self.xbox360,
             )
         except Exception as exc:
             self.report({"ERROR"}, str(exc))

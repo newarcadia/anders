@@ -63,6 +63,7 @@ from .scene import (
     uax_view_layer_update,
 )
 from .uax import (
+    convert_uax,
     UAX_CURVE_SCHEMA_DEFS,
     UAX_CURVE_TYPE_NAMES,
     UAX_GRANNY_CHUNK,
@@ -898,17 +899,23 @@ def patch_imported_uax_animation(
     return bytes(replace_ecf_chunk(bytearray(payload), UAX_GRANNY_CHUNK, bytes(writer.data)))
 
 
-def prepare_uax_export(
-    armature: bpy.types.Object,
-    action: bpy.types.Action,
-    path: str,
-    axis_forward: str = "Z",
-    axis_up: str = "Y",
-    *,
-    source_cache=None,
-) -> Tuple[bytes, Dict[str, Any]]:
+def prepare_uax_export(armature, action, path, axis_forward="Z", axis_up="Y", *, source_cache=None, xbox360=None):
     initialize_uax_animation_options(action)
-    source = uax_import_source_bytes(action, source_cache)
+    original = uax_import_source_bytes(action, source_cache)
+    native = bool(action.get("hwek_uax_xbox360"))
+    source = convert_uax(EcfFile.parse(original)) if original and native else original
+    payload, result = _prepare_uax_export(armature, action, path, axis_forward, axis_up, source)
+    if xbox360 or (xbox360 is None and native):
+        if native and payload == source:
+            payload = original
+        else:
+            payload = convert_uax(EcfFile.parse(payload), to_xbox=True)
+            parse_uax_data(path, payload)
+        result["bytes"] = len(payload)
+    return payload, result
+
+
+def _prepare_uax_export(armature, action, path, axis_forward, axis_up, source):
     signature_version = int(action.get('hwek_uax_signature_version', 1))
     curve_signatures = [(curve, uax_fcurve_signature(curve, signature_version))
                         for curve in uax_iter_action_fcurves(action)] if source else []
@@ -959,7 +966,7 @@ def prepare_uax_export(
                 "bytes": len(payload), "axis_forward": axis_forward, "axis_up": axis_up}
     if action.get('hwek_uax_pending'):
         finish_pending_uax_action(action)
-        return prepare_uax_export(armature, action, path, axis_forward, axis_up, source_cache=source_cache)
+        return _prepare_uax_export(armature, action, path, axis_forward, axis_up, source)
     source_info = parse_uax_data(path, source).granny_info if source else None
     preserve_tracks = []
     fps = uax_export_action_fps(action, bpy.context.scene)
@@ -1012,8 +1019,9 @@ def export_uax(
     path: str,
     axis_forward: str = "Z",
     axis_up: str = "Y",
+    xbox360=None,
 ) -> Dict[str, Any]:
-    payload, result = prepare_uax_export(armature, action, path, axis_forward, axis_up)
+    payload, result = prepare_uax_export(armature, action, path, axis_forward, axis_up, xbox360=xbox360)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'wb') as handle:
         handle.write(payload)

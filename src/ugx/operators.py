@@ -16,7 +16,7 @@ from .scene_import import import_ugx
 from .scene_validation import synchronize_ugx_export_meshes
 from .transfer import adopt_ugx_mesh_into_target
 
-__all__ = ('HWEK_OT_import_ugx', 'HWEK_OT_import_hwde_ugx', 'HWEK_OT_import_hw2_ugx', 'HWEK_OT_export_ugx', 'HWEK_OT_export_hwde_ugx', 'HWEK_OT_export_hw2_ugx', 'HWEK_OT_adopt_ugx_mesh')
+__all__ = ('HWEK_OT_import_ugx', 'HWEK_OT_import_hwde_ugx', 'HWEK_OT_import_hw2_ugx', 'HWEK_OT_export_ugx', 'HWEK_OT_export_hwde_ugx', 'HWEK_OT_export_xbox360_ugx', 'HWEK_OT_export_hw2_ugx', 'HWEK_OT_adopt_ugx_mesh')
 
 class HWEK_OT_import_ugx(bpy.types.Operator, ImportHelper):
     bl_idname = "hwek.import_ugx"
@@ -53,7 +53,7 @@ class HWEK_OT_import_ugx(bpy.types.Operator, ImportHelper):
 
 class HWEK_OT_import_hwde_ugx(HWEK_OT_import_ugx):
     bl_idname = "hwek.import_hwde_ugx"
-    bl_label = "Import Halo Wars: Definitive Edition UGX (v4)"
+    bl_label = "Import Halo Wars: Xbox 360 / Definitive Edition UGX (v4)"
     expected_cache_version = 4
 
 
@@ -114,6 +114,8 @@ class HWEK_OT_export_ugx(bpy.types.Operator, ExportHelper):
             "export_visual": self.export_visual,
             "allow_missing_skin_bindings": self.allow_missing_skin_bindings,
         }
+        if self.expected_cache_version == 4:
+            export_options["xbox360"] = isinstance(self, HWEK_OT_export_xbox360_ugx)
         selected_obj = context.object
         synchronize_ugx_export_meshes(selected_obj)
         obj = ugx_export_object_for(selected_obj)
@@ -206,6 +208,14 @@ class HWEK_OT_export_hwde_ugx(HWEK_OT_export_ugx):
         row.prop(self, "axis_forward", text="Forward")
         row.prop(self, "axis_up", text="Up")
         column.label(text="Adjusts the UGX skeleton bind basis. Existing UAX files stay untouched.", icon="INFO")
+
+
+@orientation_helper(axis_forward="Z", axis_up="Y")
+class HWEK_OT_export_xbox360_ugx(HWEK_OT_export_ugx):
+    bl_idname = "hwek.export_xbox360_ugx"
+    bl_label = "Export Halo Wars: Xbox 360 UGX"
+    expected_cache_version = 4
+    draw = HWEK_OT_export_hwde_ugx.draw
 
 
 class HWEK_OT_export_hw2_ugx(HWEK_OT_export_ugx):

@@ -390,19 +390,72 @@ def decode_bc5_block(data: bytes, offset: int, width: int, height: int, bx: int,
             rgba[dst + 3] = 255
 
 
+def _bc4_pixels(blocks):
+    high = (blocks & 255).astype(np.int32)
+    low = ((blocks >> 8) & 255).astype(np.int32)
+    palette = np.stack([high, low] + [((7 - i) * high + i * low) // 7 for i in range(1, 7)], axis=1)
+    short = high <= low
+    for i in range(1, 5):
+        palette[short, i + 1] = ((5 - i) * high[short] + i * low[short]) // 5
+    palette[short, 6:] = (0, 255)
+    selectors = (blocks[:, None] >> (16 + 3 * np.arange(16, dtype=np.uint64))) & 7
+    return palette[np.arange(len(blocks))[:, None], selectors]
+
+
+def _decode_blocks_numpy(data, width, height, texture_format, block_bytes):
+    cols, rows = (width + 3) // 4, (height + 3) // 4
+    words = block_bytes // 8
+    blocks = np.frombuffer(data, "<u8", rows * cols * words).reshape(-1, words)
+    output = np.empty((height, width, 4), dtype=np.uint8)
+    bc5 = texture_format in (fourcc("ATI2"), fourcc("BC5U"), fourcc("BC5S"))
+    shifts = np.arange(16, dtype=np.uint64)
+    batch = max(1, 4096 // cols)
+    for row in range(0, rows, batch):
+        end = min(row + batch, rows)
+        chunk = blocks[row * cols : end * cols]
+        pixels = np.full((len(chunk), 16, 4), 255, dtype=np.uint8)
+        if bc5:
+            pixels[:, :, 0] = _bc4_pixels(chunk[:, 0])
+            pixels[:, :, 1] = _bc4_pixels(chunk[:, 1])
+        else:
+            colors = chunk[:, -1]
+            endpoints = (colors[:, None] >> shifts[:2] * 16) & 65535
+            rgb = endpoints.astype(np.int32)[:, :, None] >> (11, 5, 0)
+            mask = np.array([31, 63, 31])
+            a, b = ((rgb & mask) * 255 // mask).transpose(1, 0, 2)
+            palette = np.stack([a, b, (2 * a + b) // 3, (a + 2 * b) // 3], axis=1)
+            selectors = (colors[:, None] >> (32 + shifts * 2)) & 3
+            if words == 1:
+                short = endpoints[:, 0] <= endpoints[:, 1]
+                palette[short, 2] = (a[short] + b[short]) // 2
+                palette[short, 3] = 0
+                pixels[short[:, None] & (selectors == 3), 3] = 0
+            elif texture_format == fourcc("DXT3"):
+                pixels[:, :, 3] = ((chunk[:, :1] >> (shifts * 4)) & 15) * 17
+            else:
+                pixels[:, :, 3] = _bc4_pixels(chunk[:, 0])
+            pixels[:, :, :3] = palette[np.arange(len(chunk))[:, None], selectors]
+        # Expand block rows into scanlines and trim partial edge blocks.
+        strip = pixels.reshape(end - row, cols, 4, 4, 4).transpose(0, 2, 1, 3, 4)
+        output[row * 4 : end * 4] = strip.reshape(-1, cols * 4, 4)[: height - row * 4, :width]
+    return output.tobytes()
+
+
 def decode_compressed_to_rgba(data: bytes, width: int, height: int, texture_format: int) -> Optional[bytes]:
     if not plausible_dimension(width) or not plausible_dimension(height):
         return None
     bc5_formats = (fourcc("ATI2"), fourcc("BC5U"), fourcc("BC5S"))
     if texture_format not in (fourcc("DXT1"), fourcc("DXT3"), fourcc("DXT5"), *bc5_formats):
         return None
-    rgba = bytearray([255]) * (width * height * 4)
     block_bytes = 8 if texture_format == fourcc("DXT1") else 16
+    if len(data) < ((width + 3) // 4) * ((height + 3) // 4) * block_bytes:
+        return None
+    if np is not None and width * height >= 4096:
+        return _decode_blocks_numpy(data, width, height, texture_format, block_bytes)
+    rgba = bytearray([255]) * (width * height * 4)
     offset = 0
     for by in range((height + 3) // 4):
         for bx in range((width + 3) // 4):
-            if offset + block_bytes > len(data):
-                return None
             if texture_format == fourcc("DXT1"):
                 decode_dxt1_block(data, offset, width, height, bx, by, rgba)
             elif texture_format == fourcc("DXT3"):
