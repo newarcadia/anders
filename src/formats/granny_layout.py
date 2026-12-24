@@ -228,7 +228,10 @@ def granny_pointer_fields(data):
 
 
 def validate_granny_layout(data):
-    granny_pointer_fields(data)
+    """Validate references and retain the decoded layouts for extended data."""
+    graph = _PointerGraph(data)
+    graph.walk()
+    return graph
 
 
 def compact_granny_data(data):

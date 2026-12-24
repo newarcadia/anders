@@ -6,7 +6,7 @@ import json
 import os
 from ..animation.actions import uax_action_group_metadata
 from ..animation.placement import PLACEMENT_PROPERTY
-from ..formats.track_masks import MASKS
+from ..ugx.skeleton_scene import TRACK_MASK_PROPERTIES
 from ..materials.context import ugx_materials_for_object
 from ..materials.hw2 import material_current_ufx_value
 from ..materials.operators import HWEK_OT_select_ufx_shader_pass
@@ -174,7 +174,7 @@ class HWEK_PT_track_masks(bpy.types.Panel):
 
     def draw(self, context):
         bone = context.bone
-        for prop, label in MASKS.values():
+        for prop, label in TRACK_MASK_PROPERTIES.values():
             row = self.layout.row(align=True)
             toggle = prop + '_override'
             row.prop(bone, toggle, text=label)
