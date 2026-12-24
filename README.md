@@ -4,6 +4,8 @@
 
 Import, edit and export models, materials, textures, animations, visual definitions and damage data for Halo Wars: Definitive Edition and Halo Wars 2. Requires Blender 4.2 or newer. Game files are not included.
 
+Xbox 360 support covers UGX models, UAX animations and DDX textures. Choose the Xbox 360 UGX exporter or enable Xbox 360 in the animation or texture exporter. Edited DXTQ textures use native tiled DDX compression.
+
 ## Install
 
 In Blender, open **Preferences > Get Extensions > Repositories** and add:

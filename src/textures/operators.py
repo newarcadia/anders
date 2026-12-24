@@ -320,23 +320,36 @@ class HWEK_OT_apply_ugx_texture_folder(bpy.types.Operator):
 class HWEK_OT_export_ugx_texture(bpy.types.Operator, ExportHelper):
     bl_idname = "hwek.export_ugx_texture"
     bl_label = "Export Active UGX Texture"
-    filename_ext = ".dds"
+    image_name: StringProperty(name="Image")
+    xbox360: BoolProperty(name="Xbox 360 DDX", default=False)
+
+    def draw(self, context):
+        self.layout.prop_search(self, "image_name", bpy.data, "images")
+        self.layout.prop(self, "xbox360")
+
+    @property
+    def filename_ext(self):
+        return ".ddx" if self.xbox360 else ".dds"
+
     filter_glob: StringProperty(default="*.dds;*.ddx", options={"HIDDEN"})
 
     def invoke(self, context, event):
-        image = active_ugx_texture_image(context.object)
+        image = getattr(context.space_data, "image", None) or active_ugx_texture_image(context.object)
+        if image:
+            self.image_name = image.name
+            self.xbox360 = bool(image.get("hwek_ugx_xbox360"))
         if image and not self.filepath:
             source = str(image.get("hwek_ugx_ddx_path", ""))
             self.filepath = os.path.join(os.path.dirname(source), os.path.basename(source))
         return super().invoke(context, event)
 
     def execute(self, context):
-        image = active_ugx_texture_image(context.object)
+        image = bpy.data.images.get(self.image_name) if self.image_name else active_ugx_texture_image(context.object)
         if image is None:
             self.report({"ERROR"}, "Active UGX material has no loaded texture image.")
             return {"CANCELLED"}
         try:
-            write_dds_image(image, self.filepath)
+            write_dds_image(image, self.filepath, xbox360=self.xbox360)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}

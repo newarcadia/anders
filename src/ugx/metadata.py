@@ -11,7 +11,7 @@ from ..formats.binary import sha256_bytes
 from .data import Bone, Section, UgxModel, ugx_game_name
 from .naming import sibling_damage_xmb
 
-__all__ = ('UGX_SOURCE_SNAPSHOT_DIR', 'build_section_entry', 'apply_common_import_metadata', 'ugx_source_bytes_for_export', 'section_property_key', 'section_entry_source_index', 'SECTION_METADATA_KEYS', 'editable_section_metadata_keys', 'set_section_metadata_properties', 'section_metadata_value', 'cache_ugx_source_snapshot', 'set_ugx_source_metadata', 'bone_bound_property_name', 'set_bone_bound_properties', 'bone_bound_property_values', 'bone_bounds_are_empty', 'lod_section_indices')
+__all__ = ('UGX_SOURCE_SNAPSHOT_DIR', 'build_section_entry', 'apply_common_import_metadata', 'ugx_source_bytes_for_export', 'ugx_export_source', 'section_property_key', 'section_entry_source_index', 'SECTION_METADATA_KEYS', 'editable_section_metadata_keys', 'set_section_metadata_properties', 'section_metadata_value', 'cache_ugx_source_snapshot', 'set_ugx_source_metadata', 'bone_bound_property_name', 'set_bone_bound_properties', 'bone_bound_property_values', 'bone_bounds_are_empty', 'lod_section_indices')
 
 UGX_SOURCE_SNAPSHOT_DIR = os.path.join(tempfile.gettempdir(), "hwek_ugx_source_snapshots")
 
@@ -66,7 +66,9 @@ def build_section_entry(section: Section, source_section_index: int, vertex_star
 def apply_common_import_metadata(obj: bpy.types.Object, model: UgxModel, import_id: str, total_lods: int):
     set_ugx_source_metadata(obj, model.path, model.original_bytes)
     obj["hwek_ugx_cache_version"] = model.cache_version
-    obj["hwek_ugx_game"] = ugx_game_name(model.cache_version)
+    if model.xbox360:
+        obj["hwek_ugx_xbox360"] = True
+    obj["hwek_ugx_game"] = "Halo Wars (Xbox 360)" if model.xbox360 else ugx_game_name(model.cache_version)
     obj["hwek_ugx_import_id"] = import_id
     obj["hwek_ugx_lod_object_count"] = total_lods
     obj["hwek_ugx_section_count"] = len(model.sections)
@@ -96,6 +98,13 @@ def apply_common_import_metadata(obj: bpy.types.Object, model: UgxModel, import_
 
 
 def ugx_source_bytes_for_export(obj: bpy.types.Object) -> Tuple[bytes, str]:
+    data, mode, _ = ugx_export_source(obj)
+    return data, mode
+
+
+def ugx_export_source(obj):
+    """Return the editable layout, source mode and optional native Xbox bytes."""
+    native = None
     source_path = str(obj.get("hwek_ugx_source_path", ""))
     expected_hash = str(obj.get("hwek_ugx_source_sha256", ""))
     source_bytes = b""
@@ -104,10 +113,14 @@ def ugx_source_bytes_for_export(obj: bpy.types.Object) -> Tuple[bytes, str]:
         try:
             with open(source_path, "rb") as handle:
                 source_bytes = handle.read()
+            if obj.get("hwek_ugx_xbox360"):
+                from .xbox import convert_ugx
+                native = source_bytes
+                source_bytes = convert_ugx(native)
             source_hash = sha256_bytes(source_bytes)
             if not expected_hash or source_hash == expected_hash:
-                return source_bytes, "source"
-        except OSError:
+                return source_bytes, "source", native
+        except (OSError, UgxError):
             source_bytes = b""
 
     snapshot_path = str(obj.get("hwek_ugx_source_cache_path", ""))
@@ -117,12 +130,12 @@ def ugx_source_bytes_for_export(obj: bpy.types.Object) -> Tuple[bytes, str]:
                 snapshot_bytes = handle.read()
             snapshot_hash = sha256_bytes(snapshot_bytes)
             if not expected_hash or snapshot_hash == expected_hash:
-                return snapshot_bytes, "snapshot"
+                return snapshot_bytes, "snapshot", None
         except OSError:
             pass
 
     if source_bytes:
-        return source_bytes, "rebased_source"
+        return source_bytes, "rebased_source", native
     raise UgxError("Source UGX changed since import and no import snapshot is available. Reimport the UGX, then export again.")
 
 

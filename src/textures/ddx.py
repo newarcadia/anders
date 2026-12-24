@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from ..errors import UgxError
 from ..formats.binary import Reader
+from .xbox import decode_surface
 from ..formats.ecf import EcfFile
 from .dds import decode_dds_to_rgba, decode_texture_payload
 
@@ -30,6 +31,7 @@ class DdxTexture:
     width: int
     height: int
     rgba: bytes
+    xbox360: bool = False
 
 
 def decode_ddx(path: str) -> DdxTexture:
@@ -59,6 +61,8 @@ def decode_ddx(path: str) -> DdxTexture:
         raise UgxError("DDX dimensions are invalid.")
     width = 1 << width_pow
     height = 1 << height_pow
+    if len(header.data) == 36 and header.data[12:16] == b"\x00\x07\x00\x06":
+        return DdxTexture(path, *decode_surface(ecf.chunks), xbox360=True)
     rgba = decode_texture_payload(mip.data, data_format, width, height)
     if rgba is None and width != height:
         swapped = decode_texture_payload(mip.data, data_format, height, width)

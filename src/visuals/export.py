@@ -56,7 +56,7 @@ def split_animation_reference(reference, action, reserved):
     return candidate.replace('/', '\\') if '\\' in reference else candidate
 
 
-def prepare_visual_export(obj, path, model_path=None, binary=None, animations=True):
+def prepare_visual_export(obj, path, model_path=None, binary=None, animations=True, *, xbox360=None):
     owner = visual_owner(obj)
     if owner is None:
         raise UgxError('Select a model or armature before exporting VIS.')
@@ -149,7 +149,7 @@ def prepare_visual_export(obj, path, model_path=None, binary=None, animations=Tr
             references[key] = reference
         if not animations:
             continue
-        payload, result = prepare_uax_export(owner, action, f'{index}.uax', source_cache=source_cache)
+        payload, result = prepare_uax_export(owner, action, f'{index}.uax', source_cache=source_cache, xbox360=xbox360)
         records.setdefault(key, []).append({'action': action, 'reference': reference, 'payload': payload,
                                             'unchanged': result['samples'] == 0,
                                             'nodes': animation_link_nodes(targets, action, reference)})

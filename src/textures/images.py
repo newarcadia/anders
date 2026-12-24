@@ -9,6 +9,7 @@ import os
 import struct
 import tempfile
 from ..errors import UgxError
+from .xbox import encode_surface
 from .dds import (
     decode_float_dds_surface,
     downsample_rgba2x,
@@ -125,7 +126,7 @@ def _dds_is_single_surface(data: bytes) -> bool:
     return struct.unpack_from('<I', data, 24)[0] <= 1
 
 
-def dds_image_bytes(image: bpy.types.Image, *, allow_packed_preview=False, source_cache=None, encoded_cache=None) -> bytes:
+def dds_image_bytes(image: bpy.types.Image, *, xbox360=None, allow_packed_preview=False, source_cache=None, encoded_cache=None) -> bytes:
     source_path = image.get("hwek_ugx_ddx_path") or getattr(image, "filepath_raw", "") or getattr(image, "filepath", "")
     source_path = os.path.abspath(bpy.path.abspath(str(source_path))) if source_path else ""
     original = b""
@@ -138,6 +139,13 @@ def dds_image_bytes(image: bpy.types.Image, *, allow_packed_preview=False, sourc
                     original = handle.read()
             if source_cache is not None:
                 source_cache[source_path] = original
+    native = bool(image.get("hwek_ugx_xbox360"))
+    if xbox360 and not native:
+        width, height = image.size
+        rgba = flip_rgba_rows_bytes(image_rgba_bytes(image), width, height)
+        return encode_surface(None, width, height, rgba)
+    if xbox360 is False and native:
+        return blender_image_dds_bytes(image)
     if original[:4] != b"DDS " and not image.get("hwek_ugx_ddx_path"):
         return blender_image_dds_bytes(image)
     if not original:
@@ -161,6 +169,15 @@ def dds_image_bytes(image: bpy.types.Image, *, allow_packed_preview=False, sourc
     if image.get("hwek_ugx_source_rgba_hash") == current_image_hash:
         encoded = original
     else:
+        if native:
+            key = (source_path, width, height, current_image_hash, 'xbox360')
+            if encoded_cache is not None and key in encoded_cache:
+                return encoded_cache[key]
+            rgba = flip_rgba_rows_bytes(blender_rgba, width, height)
+            encoded = encode_surface(original, width, height, rgba)
+            if encoded_cache is not None:
+                encoded_cache[key] = encoded
+            return encoded
         texture_format = find_tolerant_fourcc(original)
         if texture_format == fourcc("DX10"):
             texture_format = read_tolerant_dx10_format(original)
@@ -188,8 +205,8 @@ def dds_image_bytes(image: bpy.types.Image, *, allow_packed_preview=False, sourc
     return encoded
 
 
-def write_dds_image(image: bpy.types.Image, output_path: str):
-    encoded = dds_image_bytes(image)
+def write_dds_image(image: bpy.types.Image, output_path: str, *, xbox360=None):
+    encoded = dds_image_bytes(image, xbox360=xbox360)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, "wb") as handle:
         handle.write(encoded)
@@ -355,6 +372,8 @@ def image_from_ddx(path: str, non_color: bool = False, pack_preview=True) -> bpy
         set_non_color_image(image)
     image["hwek_ugx_decoded_preview"] = True
     image['hwek_ugx_dds_is_2d'] = native_dds and _dds_is_single_surface(header)
+    if texture.xbox360:
+        image["hwek_ugx_xbox360"] = True
     blender_rgba = flip_rgba_rows_bytes(texture.rgba, texture.width, texture.height)
     if np is not None:
         pixels = np.frombuffer(blender_rgba, dtype=np.uint8).astype(np.float32) / 255.0

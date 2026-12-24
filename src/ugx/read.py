@@ -58,6 +58,8 @@ from .data import (
     Vertex,
     VertexLayout,
 )
+from ..formats.xbox_granny import is_xbox_granny
+from .xbox import XBOX_SIGNATURE, convert_ugx
 from .vertices import (
     build_vertex_layout,
     decode_hw2_packed_normal,
@@ -720,6 +722,11 @@ def parse_ugx_data(path: str, data: bytes, reuse_geometry_from=None) -> UgxModel
     if ecf.file_id != UGX_FILE_ID:
         raise UgxError("ECF file is not a UGX model.")
     cached = ecf.chunks.get(CACHED_DATA_CHUNK)
+    granny = ecf.chunks.get(0x703)
+    if cached and cached.data.startswith(XBOX_SIGNATURE) and granny and is_xbox_granny(granny.data):
+        model = parse_ugx_data(path, convert_ugx(data), reuse_geometry_from)
+        model.xbox360 = True
+        return model
     vertex_buffer = ecf.chunks.get(VERTEX_BUFFER_CHUNK)
     index_buffer = ecf.chunks.get(INDEX_BUFFER_CHUNK)
     if not cached or not vertex_buffer or not index_buffer:
