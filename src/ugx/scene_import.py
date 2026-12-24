@@ -9,6 +9,7 @@ import numpy as np
 from ..errors import UgxError
 from ..materials.assignment import make_material
 from ..materials.player_color import initialize_ugx_player_color
+from .skeleton_scene import TRACK_MASK_PROPERTIES
 from .bone_data import bone_display_matrices
 from .coordinates import game_to_blender_uv_for_version, game_to_blender_vec3, reverse_triangle_winding
 from .data import UgxModel, source_vertex_section_ranges, ugx_game_name
@@ -94,6 +95,10 @@ def create_armature(model: UgxModel, collection) -> Optional[bpy.types.Object]:
             granny_bone = model.granny_info.bones[index]
             if granny_bone.name == bone.name and granny_bone.parent == bone.parent:
                 data_bone["hwek_ugx_granny_lod_error"] = float(granny_bone.lod_error)
+                for name, value in granny_bone.track_masks.items():
+                    prop, _ = TRACK_MASK_PROPERTIES[name]
+                    setattr(data_bone, prop, value)
+                    setattr(data_bone, prop + '_override', True)
                 transform = granny_bone.transform
                 data_bone['hwek_ugx_granny_local_transform'] = json.dumps(
                     [transform.flags, transform.position, transform.orientation, transform.scale_shear])

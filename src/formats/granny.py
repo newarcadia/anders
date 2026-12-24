@@ -29,6 +29,7 @@ class GrannyBoneInfo:
     transform: GrannyTransform = field(default_factory=GrannyTransform)
     inverse_world: List[List[float]] = field(default_factory=lambda: [[1.0 if row == column else 0.0 for column in range(4)] for row in range(4)])
     lod_error: float = 0.0
+    track_masks: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass

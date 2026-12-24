@@ -6,6 +6,7 @@ import json
 import os
 from ..animation.actions import uax_action_group_metadata
 from ..animation.placement import PLACEMENT_PROPERTY
+from ..ugx.skeleton_scene import TRACK_MASK_PROPERTIES
 from ..materials.context import ugx_materials_for_object
 from ..materials.hw2 import material_current_ufx_value
 from ..materials.operators import HWEK_OT_select_ufx_shader_pass
@@ -28,7 +29,7 @@ from ..ugx.metadata import (
 from ..ugx.operators import HWEK_OT_adopt_ugx_mesh
 from ..ugx.scene import ugx_armature_for, ugx_authoring_mesh_objects, ugx_export_object_for
 
-__all__ = ('draw_ugx_material_controls', 'HWEK_PT_ugx_object', 'HWEK_PT_uax_action', 'HWEK_PT_uax_placement')
+__all__ = ('draw_ugx_material_controls', 'HWEK_PT_track_masks', 'HWEK_PT_ugx_object', 'HWEK_PT_uax_action', 'HWEK_PT_uax_placement')
 
 
 class HWEK_PT_uax_action(bpy.types.Panel):
@@ -159,6 +160,31 @@ def draw_ugx_material_controls(layout, obj: Optional[bpy.types.Object], mat: bpy
                 selected_path = str(mat.get(ufx_shader_file_property_name(index), "")).strip()
                 if selected_path:
                     pass_box.label(text=f"Selected file: {os.path.basename(selected_path)}")
+
+
+class HWEK_PT_track_masks(bpy.types.Panel):
+    bl_label = "Anders Track Masks"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "bone"
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context, "bone", None) is not None and context.mode != 'EDIT_ARMATURE'
+
+    def draw(self, context):
+        bone = context.bone
+        for prop, label in TRACK_MASK_PROPERTIES.values():
+            row = self.layout.row(align=True)
+            toggle = prop + '_override'
+            row.prop(bone, toggle, text=label)
+            if getattr(bone, toggle):
+                row.prop(bone, prop, text="", slider=True)
+            else:
+                parent = bone.parent
+                while parent and not getattr(parent, toggle):
+                    parent = parent.parent
+                row.label(text=f"Inherited ({getattr(parent, prop):g})" if parent else "Inherit")
 
 
 class HWEK_PT_ugx_object(bpy.types.Panel):

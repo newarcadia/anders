@@ -62,7 +62,7 @@ from .mesh_names import patch_granny_mesh_names, patch_granny_model_name
 from .model_placement import restore_ugx_model_placement, patch_armature_model_placement
 from .naming import current_ugx_mesh_name
 from .skeleton_order import canonicalize_ugx_skeleton
-from .skeleton_scene import prepared_imported_skeleton, patch_armature_skeleton_lod
+from .skeleton_scene import prepared_imported_skeleton, patch_armature_skeleton_metadata
 from .skin_scene import prepared_rigid_skin_edits
 from .shape_scene import prepared_shape_key_edits
 from .color_scene import prepared_vertex_color_edits
@@ -204,9 +204,9 @@ def _export_new_v4_ugx(
     payload = patch_armature_model_placement(payload, model, armature)
     if payload is not model.original_bytes:
         model = parse_ugx_data(path, bytes(payload))
-    patched_lod = patch_armature_skeleton_lod(payload, model, armature)
-    if patched_lod is not payload:
-        payload = patched_lod
+    patched_metadata = patch_armature_skeleton_metadata(payload, model, armature)
+    if patched_metadata is not payload:
+        payload = patched_metadata
         model = parse_ugx_data(path, bytes(payload))
         payload, _ = canonicalize_ugx_skeleton(payload, model)
         model = parse_ugx_data(path, bytes(payload))
@@ -279,9 +279,9 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
     payload = patch_armature_model_placement(payload, model, armature)
     if payload is not model.original_bytes:
         model = parse_ugx_data(path, bytes(payload))
-    patched_lod = patch_armature_skeleton_lod(payload, model, armature, granny_metadata['bone_indices'])
-    if patched_lod is not payload:
-        payload = patched_lod
+    patched_metadata = patch_armature_skeleton_metadata(payload, model, armature, granny_metadata['bone_indices'])
+    if patched_metadata is not payload:
+        payload = patched_metadata
         model = parse_ugx_data(path, bytes(payload))
         payload, _ = canonicalize_ugx_skeleton(payload, model)
         model = parse_ugx_data(path, bytes(payload))
@@ -549,9 +549,9 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
                                                 [mesh.bone_bindings for mesh in bindings], update_bindings=skeleton_resized)
             data = replace_ecf_chunk(data, 0x703, patched_grx)
         canonical_model = parse_ugx_data(source_path, bytes(data))
-        patched_lod = patch_armature_skeleton_lod(data, canonical_model, armature)
-        if patched_lod is not data:
-            data = patched_lod
+        patched_metadata = patch_armature_skeleton_metadata(data, canonical_model, armature)
+        if patched_metadata is not data:
+            data = patched_metadata
             canonical_model = parse_ugx_data(source_path, bytes(data))
         if not structural_change and (geometry_changed or not direct_meshes):
             indices = skeleton_resized['section_mesh_indices'] if skeleton_resized else section_mesh_indices(model)

@@ -7,6 +7,7 @@ import struct
 
 from ..errors import UgxError
 from ..formats.ecf import EcfFile, replace_ecf_chunk
+from ..formats.track_masks import patch_track_masks
 from .bones import new_export_bone_matrix_rows, new_export_bone_name
 from .data import Bone, source_vertex_section_ranges
 from .granny import estimate_granny_lod_errors
@@ -20,7 +21,14 @@ from .skeleton_resize import resize_ugx_skeleton
 from .skin import new_v4_uniform_rigid_bone, vertex_group_from_section_bone
 from .transfer import refresh_export_bone_metadata
 
-__all__ = ('prepared_imported_skeleton', 'patch_armature_skeleton_lod', 'set_skeleton_lod_mode')
+__all__ = ('TRACK_MASK_PROPERTIES', 'prepared_imported_skeleton', 'patch_armature_skeleton_metadata', 'set_skeleton_lod_mode')
+
+
+TRACK_MASK_PROPERTIES = {
+    'TrackMaskLowerBody': ('anders_lower_body', 'Lower Body'),
+    'TrackMaskUpperBody': ('anders_upper_body', 'Upper Body'),
+    'TrackMaskPoints': ('anders_points', 'Points'),
+}
 
 
 def set_skeleton_lod_mode(armature, value):
@@ -31,26 +39,37 @@ def set_skeleton_lod_mode(armature, value):
         armature['hwek_ugx_granny_lod_type'] = value
 
 
-def patch_armature_skeleton_lod(data, model, armature, bone_indices=None):
+def patch_armature_skeleton_metadata(data, model, armature, bone_indices=None):
     if armature is None:
         return data
     bones = ugx_ordered_armature_bones(armature)
-    if 'hwek_ugx_granny_lod_type' not in armature and not any('hwek_ugx_granny_lod_error' in bone for bone in bones):
-        return data
     if bone_indices is None:
         if len(bones) != len(model.bones):
-            raise UgxError('Skeleton LOD editing needs the exported index of each armature bone.')
+            raise UgxError('Skeleton metadata editing needs the exported index of each armature bone.')
         bone_indices = {bone.name: index for index, bone in enumerate(bones)}
     native_errors = [bone.lod_error for bone in model.granny_info.bones]
     errors = list(native_errors)
+    edits = {}
     for bone in bones:
+        index = bone_indices[bone.name]
         if 'hwek_ugx_granny_lod_error' in bone:
-            errors[bone_indices[bone.name]] = float(bone['hwek_ugx_granny_lod_error'])
+            errors[index] = float(bone['hwek_ugx_granny_lod_error'])
+        # Older .blend files have no override property. Only an explicit
+        # switch back to inheritance should remove an existing field.
+        for name, (prop, _) in TRACK_MASK_PROPERTIES.items():
+            toggle = prop + '_override'
+            if bone.is_property_set(toggle):
+                weight = getattr(bone, prop) if getattr(bone, toggle) else None
+                if weight != model.granny_info.bones[index].track_masks.get(name):
+                    edits.setdefault(index, {})[name] = weight
     lod_type = int(armature.get('hwek_ugx_granny_lod_type', model.granny_info.skeleton_lod_type))
-    if lod_type == model.granny_info.skeleton_lod_type and errors == native_errors:
+    lod_changed = lod_type != model.granny_info.skeleton_lod_type or errors != native_errors
+    if not edits and not lod_changed:
         return data
     native = EcfFile.parse(bytes(data)).chunks[0x703].data
-    patched = patch_granny_skeleton_lod(native, lod_type, errors)
+    patched = patch_granny_skeleton_lod(native, lod_type, errors) if lod_changed else native
+    if edits:
+        patched = patch_track_masks(patched, edits)
     return data if patched is native else replace_ecf_chunk(bytearray(data), 0x703, patched)
 
 
