@@ -3,9 +3,10 @@
 import bpy
 import json
 from .context import ugx_material_cache_version
-from .data import HW1_PARAMETER_SOCKETS, hw_shader_socket_name
+from .data import HW1_PARAMETER_SOCKETS, hw2_albedo_alpha_mode, hw_shader_socket_name
 from .groups import hw_shader_group_matches_builtin
 from .properties import (
+    ufx_attr_property_name,
     ufx_buffer_float_label,
     ufx_buffer_float_property_name,
     ufx_buffer_float_values_from_hex,
@@ -14,7 +15,7 @@ from .properties import (
 )
 from .sockets import active_ugx_material_shader, ugx_constant_socket_value, ugx_parameter_socket_property
 
-__all__ = ('cleanup_ugx_texture_nodes', 'bind_ugx_parameter_socket', 'retarget_ugx_parameter_drivers', 'migrate_ugx_parameter_nodes', 'hw2_parameter_property', 'ensure_ugx_parameter_nodes', 'connect_ugx_uv_scales', 'draw_inline_ugx_parameters')
+__all__ = ('cleanup_ugx_texture_nodes', 'bind_ugx_parameter_socket', 'retarget_ugx_parameter_drivers', 'migrate_ugx_parameter_nodes', 'hw2_parameter_property', 'connect_hw2_albedo_alpha', 'ensure_ugx_parameter_nodes', 'connect_ugx_uv_scales', 'draw_inline_ugx_parameters')
 
 def cleanup_ugx_texture_nodes(mat):
     tree = mat.node_tree
@@ -128,6 +129,46 @@ def hw2_parameter_property(mat, buffer_name, offset):
     return None
 
 
+def connect_hw2_albedo_alpha(mat, shader):
+    """Preview coverage without adding a texture slot or changing game data."""
+    if not hw_shader_group_matches_builtin(shader.node_tree, 6):
+        return
+    alpha = shader.inputs["Albedo Alpha"]
+    test = shader.inputs["Alpha Test"]
+    if test.is_linked:
+        return
+    if alpha.is_linked:
+        # A different image or a user-supplied mask takes precedence.
+        link = alpha.links[0]
+        if (link.from_node.name != shader.get("hwek_auto_albedo_alpha")
+                or link.from_node.type != 'TEX_IMAGE' or link.from_socket.name != "Alpha"):
+            return
+    test.hide = True
+    alpha.hide_value = True
+    mode = hw2_albedo_alpha_mode(
+        mat.get(ufx_attr_property_name("shaderPermutationName0")),
+        mat.get(ufx_attr_property_name("blendMode")),
+    )
+    albedo = shader.inputs["Albedo"]
+    texture = albedo.links[0].from_node if albedo.is_linked else None
+    seen = set()
+    while texture and texture.type == 'REROUTE' and texture.as_pointer() not in seen:
+        seen.add(texture.as_pointer())
+        texture = texture.inputs[0].links[0].from_node if texture.inputs[0].is_linked else None
+    source = None
+    if (mode != "OPAQUE" and texture and texture.type == 'TEX_IMAGE'
+            and texture.get("hwek_ugx_slot_index") == 0):
+        source = texture.outputs["Alpha"]
+    if alpha.is_linked and alpha.links[0].from_socket != source:
+        mat.node_tree.links.remove(alpha.links[0])
+        del shader["hwek_auto_albedo_alpha"]
+    if source and not alpha.is_linked:
+        mat.node_tree.links.new(source, alpha)
+        shader["hwek_auto_albedo_alpha"] = texture.name
+    test.default_value = float(mode == "CUTOUT")
+    alpha.hide = not alpha.is_linked
+
+
 def ensure_ugx_parameter_nodes(mat):
     version = ugx_material_cache_version(mat)
     shader = active_ugx_material_shader(mat, version)
@@ -171,6 +212,7 @@ def ensure_ugx_parameter_nodes(mat):
     else:
         attrs = json.loads(mat.get("hwek_ugx_ufx_attrs", "{}"))
         standard = str(attrs.get("shaderPermutationName0", {}).get("value", "")).upper().startswith("HOGAN_STANDARD_")
+        connect_hw2_albedo_alpha(mat, shader)
         prop = hw2_parameter_property(mat, "PSCBData", 6)
         if standard and prop is not None and shader.inputs.get("Emission") is not None:
             bind_ugx_parameter_socket(mat, shader.inputs["Emission"], prop)
@@ -239,7 +281,10 @@ def draw_inline_ugx_parameters(layout, mat, cache_version):
         for name in attrs:
             prop = v4_attr_property_name(name)
             if prop in mat:
-                layout.prop(mat, f'[{json.dumps(prop)}]', text=labels.get(name, name))
+                label = labels.get(name, name)
+                if name == "Opacity" and (int(mat.get(v4_attr_property_name("Flags"), 1)) & 2) == 0:
+                    label = "Opacity (inactive)"
+                layout.prop(mat, f'[{json.dumps(prop)}]', text=label)
         return
     standard = str(json.loads(mat.get("hwek_ugx_ufx_attrs", "{}")).get("shaderPermutationName0", {}).get("value", "")).upper().startswith("HOGAN_STANDARD_")
     for index, buffer in enumerate(json.loads(mat.get("hwek_ugx_ufx_constant_buffers", "[]"))):
