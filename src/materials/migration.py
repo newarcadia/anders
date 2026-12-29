@@ -50,6 +50,9 @@ def ensure_builtin_hw_shader_groups_after_startup():
             expected = list(signature["interface"])
             if version == 6 and "Shader Passes" not in names:
                 expected.remove("Shader Passes")
+            if version == 6 and int(duplicate.get("hwek_ugx_shader_builtin_version", 0)) < 14:
+                expected.remove("Albedo Alpha")
+                expected.remove("Alpha Test")
             if names != expected:
                 continue
             candidate = hw_shader_group_legacy_copy(duplicate, version)

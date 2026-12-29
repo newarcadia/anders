@@ -10,6 +10,7 @@ from ..textures.images import image_from_ddx, image_rgba_bytes, missing_texture_
 from ..textures.paths import disabled_texture_path
 from .data import Material, hw_shader_socket_name, texture_usage_from_suffix
 from .nodes import create_hw_shader_node
+from .parameters import connect_hw2_albedo_alpha
 from .context import ugx_material_cache_version
 from .sockets import active_ugx_material_shader
 from .properties import apply_ufx_material_metadata, apply_v4_material_metadata
@@ -203,6 +204,8 @@ def repair_ugx_material_texture_links(mat: bpy.types.Material):
         for other in shader.inputs:
             if other == socket or sources.get(other.name) != node:
                 continue
+            if version == 6 and other.name == "Albedo Alpha":
+                continue
             if other.name in plan or other.name not in indices:
                 for link in list(other.links):
                     mat.node_tree.links.remove(link)
@@ -214,6 +217,8 @@ def repair_ugx_material_texture_links(mat: bpy.types.Material):
             repaired += 1
         node["hwek_ugx_slot_index"] = slot_index
         node["hwek_ugx_usage"] = str(slots[slot_index]["usage"])
+    if version == 6:
+        connect_hw2_albedo_alpha(mat, shader)
     mat.node_tree.update_tag()
     mat.update_tag()
     return repaired, skipped

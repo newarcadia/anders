@@ -26,7 +26,7 @@ from ..formats.bdt import (
 from ..textures.paths import disabled_texture_path
 from ..formats.bdt_edit import bdt_record_name, read_bdt_document
 
-__all__ = ('V4_MATERIAL_MAP_USAGES', 'V4_MATERIAL_USAGE_ALIASES', 'V4_SOURCE_MATERIAL_ATTRS', 'V4_DEFAULT_DIFFUSE_TEXTURE', 'Material', 'parse_ufx_shader_hash', 'ufx_buffer_bytes_from_hex', 'bdt_value_kind', 'bdt_value_json', 'ufx_constant_buffer_json', 'hogan_texture_usage', 'HOGAN_TEXTURE_SLOT_ORDER', 'HW2_MATERIAL_FIELD_NAMES', 'hogan_texture_usages', 'hogan_material_name', 'ugx_material_display_name', 'texture_usage_from_suffix', 'editable_ugx_texture_slot', 'HW1_PARAMETER_SOCKETS', 'name_is_standard_hw2_material', 'hw_shader_socket_name', 'v4_material_usage', 'v4_material_slot_flags', 'v4_material_uvw_values', 'v4_material_attr_raw_flags', 'build_v4_material_bdt', 'HW2_STATIC_MATERIAL_DEFAULT', 'HW2_SKINNED_MATERIAL_DEFAULT', 'parse_bool_value', 'hw2_buffer_storage_flags', 'hw2_material_spec_from_parsed', 'build_v6_material_bdt_from_specs')
+__all__ = ('V4_MATERIAL_MAP_USAGES', 'V4_MATERIAL_USAGE_ALIASES', 'V4_SOURCE_MATERIAL_ATTRS', 'V4_DEFAULT_DIFFUSE_TEXTURE', 'Material', 'parse_ufx_shader_hash', 'ufx_buffer_bytes_from_hex', 'bdt_value_kind', 'bdt_value_json', 'ufx_constant_buffer_json', 'hogan_texture_usage', 'HOGAN_TEXTURE_SLOT_ORDER', 'HW2_MATERIAL_FIELD_NAMES', 'hogan_texture_usages', 'hogan_material_name', 'ugx_material_display_name', 'texture_usage_from_suffix', 'editable_ugx_texture_slot', 'HW1_PARAMETER_SOCKETS', 'name_is_standard_hw2_material', 'hw2_albedo_alpha_mode', 'hw_shader_socket_name', 'v4_material_usage', 'v4_material_slot_flags', 'v4_material_uvw_values', 'v4_material_attr_raw_flags', 'build_v4_material_bdt', 'HW2_STATIC_MATERIAL_DEFAULT', 'HW2_SKINNED_MATERIAL_DEFAULT', 'parse_bool_value', 'hw2_buffer_storage_flags', 'hw2_material_spec_from_parsed', 'build_v6_material_bdt_from_specs')
 
 V4_MATERIAL_MAP_USAGES = (
     "diffuse", "normal", "gloss", "opacity", "xform", "emissive", "ao",
@@ -330,6 +330,20 @@ HW1_PARAMETER_SOCKETS = {
 
 def name_is_standard_hw2_material(material: Material) -> bool:
     return str(material.ufx_attrs.get("shaderPermutationName0", {}).get("value", "")).upper().startswith("HOGAN_STANDARD_")
+
+
+def hw2_albedo_alpha_mode(permutation, blend_mode):
+    """Return preview coverage for the first native albedo map."""
+    match = re.fullmatch(r"HOGAN_(STANDARD|FOLIAGE)_([0-9A-F]{16})", str(permutation).upper())
+    if not match:
+        return "OPAQUE"
+    family, bits = match.groups()
+    # These are shader permutation bits, not HWDE BlendType values.
+    if int(bits, 16) & (0x01 if family == "FOLIAGE" else 0x40):
+        return "CUTOUT"
+    if family == "STANDARD" and str(blend_mode) in ("1", "2"):
+        return "BLEND"
+    return "OPAQUE"
 
 
 def hw_shader_socket_name(usage: str, cache_version: int) -> str:

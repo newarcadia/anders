@@ -7,14 +7,14 @@ from ..errors import UgxError
 
 __all__ = ('HW_SHADER_BUILTIN_VERSION', 'HW_SHADER_GROUP_SIGNATURES', 'hw_shader_group_signature', 'hw_shader_group_name', 'hw_shader_group_interface_names', 'hw_shader_group_matches_builtin', 'new_hw_shader_interface_socket', 'hw_shader_node', 'hw_shader_socket', 'link_hw_shader_nodes', 'add_hw_shader_normal_z_preview', 'add_hw_shader_normal_preview', 'upgrade_hw1_surface_preview', 'build_builtin_hwde_shader_group', 'build_builtin_hw2_shader_group', 'build_builtin_hw_shader_group', 'hw_shader_groups_have_same_graph', 'hw_shader_group_legacy_copy', 'migrate_builtin_hw_shader_group_users', 'ensure_hw_shader_group')
 
-HW_SHADER_BUILTIN_VERSION = 13
+HW_SHADER_BUILTIN_VERSION = 14
 
 
 HW_SHADER_GROUP_SIGNATURES = {
     4: {
         "name": "Halo Wars DE",
-        "nodes": 26,
-        "links": 42,
+        "nodes": 29,
+        "links": 46,
         "interface": [
             "BSDF", "Player_color", "Diffuse (df)", "Normal (nm)", "Specular (sp)", "Alpha (op)",
             "Emmissive (em)", "Emmissive_player_color (ef)", "Player_color (xf)", "Environment (en)",
@@ -25,10 +25,11 @@ HW_SHADER_GROUP_SIGNATURES = {
     },
     6: {
         "name": "Halo Wars 2",
-        "nodes": 19,
-        "links": 30,
+        "nodes": 23,
+        "links": 37,
         "interface": [
             "BSDF", "Player Color", "Albedo", "Emissive", "Normal", "Specular", "Masks", "Emission", "Shader Passes",
+            "Albedo Alpha", "Alpha Test",
         ],
     },
 }
@@ -220,6 +221,51 @@ def _configure_hw1_player_color_mask(group):
     group.links.new(channel.outputs["Green"], group.nodes["Player Mask"].inputs["Color"])
 
 
+def _configure_hw1_opacity(group):
+    # HW1 Flags bit 1 enables the scalar. Some older exporters wrote a
+    # placeholder byte even when the flag was clear. Keep that byte editable
+    # and leave the separate opacity texture in the path in both cases.
+    flags = hw_shader_node(group, "ShaderNodeMath", "Low Flag Bits", (-800, -1260))
+    flags.operation = "FLOORED_MODULO"
+    flags.inputs[1].default_value = 4.0
+    disabled = hw_shader_node(group, "ShaderNodeMath", "Opacity Disabled", (-580, -1260))
+    disabled.operation = "LESS_THAN"
+    disabled.inputs[1].default_value = 2.0
+    scalar = hw_shader_node(group, "ShaderNodeMath", "Enabled Opacity", (-160, -1100))
+    scalar.operation = "MAXIMUM"
+    opacity = group.nodes["Material Opacity"]
+    opacity.location = (-380, -1100)
+    group.links.new(group.nodes["Group Input"].outputs["Flags"], flags.inputs[0])
+    group.links.new(flags.outputs[0], disabled.inputs[0])
+    group.links.new(disabled.outputs[0], scalar.inputs[1])
+    group.links.new(opacity.outputs[0], scalar.inputs[0])
+    group.links.new(scalar.outputs[0], group.nodes["Texture Opacity"].inputs[0])
+
+
+def _configure_hw2_opacity(group):
+    # Opaque permutations never connect albedo alpha. Cutouts use 0.5,
+    # while forward materials keep fractional coverage, including emission.
+    new_hw_shader_interface_socket(group, "Albedo Alpha", "INPUT", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    new_hw_shader_interface_socket(group, "Alpha Test", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    inputs = group.nodes["Group Input"].outputs
+    mask = hw_shader_node(group, "ShaderNodeMath", "Alpha Cutout", (160, -680))
+    mask.operation = "ROUND"
+    coverage = hw_shader_node(group, "ShaderNodeMix", "Albedo Coverage", (450, -570))
+    coverage.data_type = "FLOAT"
+    clear = hw_shader_node(group, "ShaderNodeBsdfTransparent", "Uncovered Surface", (900, -310))
+    mix = hw_shader_node(group, "ShaderNodeMixShader", "Surface Coverage", (1150, 240))
+    output = group.nodes["Group Output"]
+    output.location = (1400, 240)
+    group.links.new(inputs["Albedo Alpha"], mask.inputs[0])
+    group.links.new(inputs["Alpha Test"], coverage.inputs[0])
+    group.links.new(inputs["Albedo Alpha"], coverage.inputs[2])
+    group.links.new(mask.outputs[0], coverage.inputs[3])
+    group.links.new(coverage.outputs[0], mix.inputs[0])
+    group.links.new(clear.outputs[0], mix.inputs[1])
+    group.links.new(group.nodes["Surface + Emissive"].outputs[0], mix.inputs[2])
+    group.links.new(mix.outputs[0], output.inputs["BSDF"])
+
+
 def build_builtin_hwde_shader_group() -> bpy.types.NodeTree:
     group = bpy.data.node_groups.new(hw_shader_group_name(4), "ShaderNodeTree")
     try:
@@ -309,7 +355,7 @@ def build_builtin_hwde_shader_group() -> bpy.types.NodeTree:
         alpha.operation = "MULTIPLY"
         alpha.use_clamp = True
         group.links.new(group_input.outputs["Opacity"], opacity.inputs[0])
-        group.links.new(opacity.outputs[0], alpha.inputs[0])
+        _configure_hw1_opacity(group)
         group.links.new(group_input.outputs["Alpha (op)"], alpha.inputs[1])
         group.links.new(alpha.outputs[0], principled.inputs["Alpha"])
 
@@ -342,7 +388,7 @@ def build_builtin_hw2_shader_group() -> bpy.types.NodeTree:
         new_hw_shader_interface_socket(group, "Shader Passes", "INPUT", "NodeSocketFloat")
 
         group_input = hw_shader_node(group, "NodeGroupInput", "Group Input", (-930, 260))
-        group_output = hw_shader_node(group, "NodeGroupOutput", "Group Output", (900, 260))
+        hw_shader_node(group, "NodeGroupOutput", "Group Output", (1400, 240))
         principled = hw_shader_node(group, "ShaderNodeBsdfPrincipled", "Halo Wars 2 Surface", (430, 280))
         normal_map = add_hw_shader_normal_preview(group, group_input, -250)
         packed = hw_shader_node(group, "ShaderNodeSeparateColor", "Packed Map", (-610, 80))
@@ -380,7 +426,7 @@ def build_builtin_hw2_shader_group() -> bpy.types.NodeTree:
         link_hw_shader_nodes(group, group_input, ("Emission",), emission, ("Strength",))
         group.links.new(principled.outputs["BSDF"], add_shader.inputs[0])
         group.links.new(emission.outputs[0], add_shader.inputs[1])
-        link_hw_shader_nodes(group, add_shader, ("Shader",), group_output, ("BSDF",))
+        _configure_hw2_opacity(group)
 
         group["hwek_ugx_shader_builtin"] = True
         group["hwek_ugx_shader_builtin_version"] = HW_SHADER_BUILTIN_VERSION
@@ -406,7 +452,7 @@ def hw_shader_groups_have_same_graph(first, second):
         other = second.nodes.get(node.name)
         if other is None or node.bl_idname != other.bl_idname:
             return False
-        for name in ("operation", "blend_type", "mode", "use_clamp", "space", "uv_map"):
+        for name in ("operation", "blend_type", "mode", "use_clamp", "space", "uv_map", "mute"):
             if getattr(node, name, None) != getattr(other, name, None):
                 return False
         if node.type in ("GROUP_INPUT", "GROUP_OUTPUT"):
@@ -455,6 +501,23 @@ def hw_shader_group_legacy_copy(group, version):
             link = color.links[0]
             if link.from_node == candidate.nodes.get('Group Input') and link.from_socket.name == 'Player_color (xf)':
                 _configure_hw1_player_color_mask(candidate)
+    if builtin_version < 14:
+        # Only replace the original wire. A disconnected or redirected
+        # input is a user edit, even when every node still has its stock name.
+        if version == 4:
+            target = candidate.nodes.get("Texture Opacity")
+            source = candidate.nodes.get("Material Opacity")
+            socket = target.inputs[0] if target and target.type == 'MATH' else None
+            if (source and socket and socket.is_linked and socket.links[0].from_node == source
+                    and candidate.nodes.get("Group Input") and "Flags" in candidate.nodes["Group Input"].outputs):
+                _configure_hw1_opacity(candidate)
+        else:
+            target = candidate.nodes.get("Group Output")
+            source = candidate.nodes.get("Surface + Emissive")
+            socket = target.inputs.get("BSDF") if target else None
+            if (source and socket and socket.is_linked and socket.links[0].from_node == source
+                    and candidate.nodes.get("Group Input") and "Albedo Alpha" not in candidate.nodes["Group Input"].outputs):
+                _configure_hw2_opacity(candidate)
     return candidate
 
 
@@ -495,7 +558,8 @@ def migrate_builtin_hw_shader_group_users(
                     tree.links.remove(link)
             old_names = {"Albedo (al)": "Albedo", "Emissive (em)": "Emissive", "Normal (nm)": "Normal", "Specular (sp)": "Specular", "Packed Map (pm)": "Masks"} if int(new_group.get("hwek_ugx_shader_game_version", 0)) == 6 else {}
             for socket_name, value in defaults.items():
-                if socket_name == 'Modulate (ml)' and not any(name == socket_name for _, name in incoming):
+                if (socket_name == 'Modulate (ml)' and int(old_group.get('hwek_ugx_shader_builtin_version', 0)) < 11
+                        and not any(name == socket_name for _, name in incoming)):
                     value = (1, 1, 1, 1)
                 socket = node.inputs.get(old_names.get(socket_name, socket_name))
                 if socket is None or not hasattr(socket, "default_value"):
