@@ -15,6 +15,7 @@ Anders is a Python package. Install its extension ZIP, or keep the complete sour
 | `src/materials/` | HW1/HW2 material data, shader groups, node bindings, baking and migration |
 | `src/porting/` | Removing source metadata and converting HW1 assets to HW2 |
 | `src/visuals/` | VIS associations, bone markers, animation links, damage templates and paired exports |
+| `src/terrain/` | Terrain editor, Blender controls, exchange codecs and format validation |
 | `src/ui/` | Preferences, panels and node controls |
 | `src/registration.py` | Registration order, menus, handlers, timers and session cache cleanup |
 | `scripts/` | Source checks, packaging and development installation |
@@ -68,7 +69,23 @@ python3 scripts/package.py --output out/anders.zip
 python3 scripts/install_dev.py --repository /path/to/blender-development-repository
 ```
 
-The packager reads the manifest's build paths, checks the compatibility version, includes the license, excludes tests and generated files, and writes a deterministic ZIP plus size/hash metadata. CMake uses this packager. The toolkit owns the Visual Studio utility project and stages the same root files and Python modules into an extension archive. Cutter terrain conversion ships separately with the toolkit and uses the installed Anders codecs.
+The packager reads the manifest's build paths, checks the compatibility version, includes the license, excludes tests and generated files, and writes a deterministic ZIP plus size/hash metadata. CMake uses this packager. The toolkit owns the Visual Studio utility project and stages the same root files and Python modules into an extension archive.
+
+## Terrain editor
+
+Develop terrain editing directly in `src/terrain/`. Anders owns the editor, mesh conversion, materials, layer painting and exchange codec. Cutter opens the installed extension and validates edits against the native map. A normal Anders build needs no toolkit checkout or extra archive.
+
+The format module must stay independent of Blender. The source checker verifies imports and package contents. Registration unloads the terrain package as a unit during development reloads.
+
+To verify a local archive, install it in a clean Blender profile. Run the toolkit regression in a separate background process:
+
+```sh
+blender --background --disable-autoexec --python-exit-code 1 --python "/path/to/Halo Wars Modding Toolkit/tests/blender/terrain_roundtrip.py"
+```
+
+The regression creates disposable maps, exercises the Anders operators and checks native data after save, reopen, resize and failed edits. It must not be run in an interactive session.
+
+For a local upgrade rehearsal without changing tracked version metadata, pass `--local-version YEAR.MONTH.DAYREV` to the packager. Never use a local rehearsal archive for publication.
 
 Create a separate local development repository in Blender Preferences and point it at the directory supplied to `install_dev.py`. The installer copies the package there and replaces only that development copy. It does not change the source checkout or the normal installed extension.
 

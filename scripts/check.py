@@ -6,6 +6,7 @@ from pathlib import Path
 from package import extension_files, validate_version
 
 PURE_MODULES = (
+    'terrain.terrain_format',
     'formats.binary', 'formats.ecf', 'formats.bdt', 'formats.granny', 'formats.matrix', 'formats.ufx', 'formats.xmb', 'formats.native_xml', 'formats.vis',
     'ugx.data', 'ugx.read', 'ugx.vertices', 'materials.data', 'animation.uax',
     'textures.header', 'textures.compression', 'textures.dds', 'textures.ddx', 'textures.paths',
@@ -22,8 +23,14 @@ def imports(tree, module):
             if node.level:
                 base = module.split('.')[:-1]
                 keep = len(base) - node.level + 1
-                name = '.'.join(base[:keep] + (node.module or '').split('.'))
-                dependencies.add(name)
+                if node.module:
+                    dependencies.add('.'.join([*base[:keep], node.module]))
+                else:
+                    # 'from . import sibling' binds modules, not the package itself.
+                    for alias in node.names:
+                        name = '.'.join([*base[:keep], alias.name])
+                        if name != 'terrain.anders':  # Package-level asset codec binding.
+                            dependencies.add(name)
             else:
                 external.add((node.module or '').split('.')[0])
         elif isinstance(node, ast.Try):
@@ -68,11 +75,15 @@ def check_architecture(root, trees):
     lifecycle = ast.literal_eval(next(node.value for node in modules['lifecycle'].body
                                      if isinstance(node, ast.Assign)))
     positions = {name: index for index, name in enumerate(lifecycle)}
-    expected = set(modules) - {'lifecycle', 'compatibility'}
+    # TerrainRegistration imports and unloads this optional package as a unit.
+    terrain = {name for name in modules if name.startswith('terrain.')}
+    expected = set(modules) - terrain - {'lifecycle', 'compatibility'}
     if set(positions) != expected or len(positions) != len(lifecycle):
         raise ValueError('Reload order does not cover every implementation module exactly once')
     for name in expected:
         for dependency in graph[name][0]:
+            if dependency in terrain:
+                raise ValueError(f'{name} imports optional terrain module {dependency} during startup')
             if positions[dependency] >= positions[name]:
                 raise ValueError(f'Reload order loads {name} before {dependency}')
 
@@ -106,9 +117,18 @@ def main():
     root = Path(__file__).resolve().parents[1]
     manifest, files = extension_files(root)
     validate_version(root, manifest)
+    # The editor is part of Anders. Check local modules against the manifest,
+    # including modules loaded only when a Blender operator is invoked.
+    terrain = root / 'src/terrain'
+    required = {terrain / name for name in ('__init__.py', 'terrain.py', 'terrain_ui.py', 'terrain_fbx.py',
+                                           'authoring.py', 'terrain_layers.py', 'terrain_mesh.py',
+                                           'terrain_textures.py', 'LICENSE', 'NOTICE')}
+    missing = required.difference(files)
+    if missing:
+        raise ValueError(f'Missing terrain package files: {sorted(p.name for p in missing)}')
     paths = [path for path in files if path.suffix == '.py']
     paths.extend((root / 'scripts').glob('*.py'))
-    trees = {path: ast.parse(path.read_text(), filename=str(path)) for path in paths}
+    trees = {path: ast.parse(path.read_text(encoding="utf-8"), filename=str(path)) for path in paths}
     check_architecture(root, trees)
     if not args.no_lint:
         check_names(trees)
