@@ -8,7 +8,7 @@ import json
 import struct
 from array import array
 
-__all__ = ('uax_fcurve_signature', 'uax_track_action_signatures', 'uax_action_signature', 'uax_armature_signature', 'blender_data_path_string', 'uax_source_name_for_bone', 'uax_animation_name_for_bone', 'uax_iter_action_fcurves', 'set_uax_animation_flag', 'uax_action_group_metadata', 'uax_loop_translation', 'set_uax_loop_translation')
+__all__ = ('uax_basis_signatures', 'uax_fcurve_signature', 'uax_track_action_signatures', 'uax_action_signature', 'uax_armature_signature', 'blender_data_path_string', 'uax_source_name_for_bone', 'uax_animation_name_for_bone', 'uax_iter_action_fcurves', 'set_uax_animation_flag', 'uax_action_group_metadata', 'uax_loop_translation', 'set_uax_loop_translation')
 
 
 def set_uax_animation_flag(action, flag, enabled):
@@ -37,7 +37,7 @@ def set_uax_loop_translation(action, value):
     groups[index]['loop_translation'] = list(value)
     action['hwek_uax_track_groups_metadata'] = json.dumps(groups)
 
-def uax_fcurve_signature(curve, version=2) -> str:
+def uax_fcurve_signature(curve, version=3) -> str:
     group = curve.group
     if group is not None and group.mute:
         return ""
@@ -54,6 +54,8 @@ def uax_fcurve_signature(curve, version=2) -> str:
         (curve.sampled_points, (('co', 2, 'f'),)),
     ):
         digest.update(struct.pack('<Q', len(collection)))
+        if not collection:
+            continue
         for name, width, code in properties:
             values = array(code, [0]) * (len(collection) * width)
             collection.foreach_get(name, values)
@@ -63,8 +65,16 @@ def uax_fcurve_signature(curve, version=2) -> str:
                             modifier.frame_start, modifier.frame_end, modifier.blend_in, modifier.blend_out,
                             modifier.use_influence, modifier.influence, modifier.reference_value,
                             modifier.default_min, modifier.default_max)).encode())
-        digest.update(repr(tuple((point.frame, point.min, point.max)
-                                 for point in modifier.control_points)).encode())
+        points = modifier.control_points
+        if version < 3:
+            digest.update(repr(tuple((point.frame, point.min, point.max) for point in points)).encode())
+        else:
+            digest.update(struct.pack('<Q', len(points)))
+            if points:
+                values = array('f', [0]) * len(points)
+                for prop in ('frame', 'min', 'max'):
+                    points.foreach_get(prop, values)
+                    digest.update(values)
     return digest.hexdigest()
 
 
@@ -101,6 +111,22 @@ def uax_track_action_signatures(action: bpy.types.Action, armature: Optional[bpy
         if name is not None:
             signatures.setdefault(name, []).append(signature)
     return {name: hashlib.sha256(repr(values).encode()).hexdigest() if all(values) else "" for name, values in signatures.items()}
+
+
+def uax_basis_signatures(action, owner, signatures):
+    # A location edit must not refit dense rotations or discard native shear
+    # that the editable Blender basis cannot represent.
+    dense = {curve.data_path.rsplit('.', 1)[0] for curve, _ in signatures
+             if curve.data_path.endswith(('.rotation_quaternion', '.scale'))
+             and any(mod.use_restricted_range and mod.type == 'ENVELOPE' for mod in curve.modifiers)}
+    projected = json.loads(action.get('hwek_uax_projected_bones', '[]'))
+    dense.update(f'pose.bones["{blender_data_path_string(name)}"]' for name in projected)
+    if not dense:
+        return {}
+    basis = [(curve, signature) for curve, signature in signatures
+             if not curve.data_path.startswith('pose.bones[')
+             or (curve.data_path.rsplit('.', 1)[0] in dense and not curve.data_path.endswith('.location'))]
+    return uax_track_action_signatures(action, owner, basis)
 
 
 def uax_action_signature(action: bpy.types.Action, curve_signatures=None) -> str:

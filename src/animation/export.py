@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from array import array
+from functools import lru_cache
 import bpy
 from mathutils import Matrix
 from ..ugx.model_space import ugx_model_matrix, ugx_model_transform_objects
@@ -17,6 +18,7 @@ import zlib
 from ..errors import UgxError
 from .binding import granny_model_name_key, granny_track_group_sort_flags
 from ..formats.ecf import EcfFile, UAX_FILE_ID, build_ecf_file, replace_ecf_chunk
+from ..formats.files import write_ugx_export_files
 from ..formats.granny import (
     GRX_FILE_INFO_ANIMATIONS,
     GRX_FILE_INFO_TRACK_GROUPS,
@@ -26,6 +28,7 @@ from ..formats.granny import (
     GrxWriter,
     grx_array_header,
     grx_cstring,
+    grx_curve_info,
     grx_ref_array,
     grx_ref_array_from_header,
     grx_u64,
@@ -35,12 +38,14 @@ from ..formats.granny import (
     write_grx_type_schema,
 )
 from ..formats.matrix import mat3_mul, mat4_inverse, mat4_mul
-from ..formats.granny_transform import granny_unretarget_transform, granny_transform_rows
-from ..formats.granny import GrannyTransform
-from .curve_fitting import fit_bezier_steps, bezier_granny_controls, float32_curve_error
+from ..formats.granny_transform import granny_unretarget_transform, granny_rotation_matrix
+from .batch_sampling import NativePoseBatchSampler
+from .curve_fitting import fit_bezier_batch_steps, fit_bezier_steps, write_bezier_granny_controls, float32_curve_error
 from .local_sampling import local_export_channel_sampler
 from .keyframes import uax_scene_evaluation_frame
-from .scene import uax_retarget_offsets
+from .scene import uax_retarget_offsets, uax_track_local_rows, uax_tracks_for_armature
+from .channels import prepare_uax_track, uax_curve_break_times
+from ..ugx.coordinates import blender_to_game_vec3
 from ..ugx.transforms import (
     blender_matrix_to_game_rows,
     game_rows_to_blender_matrix,
@@ -49,6 +54,7 @@ from ..ugx.transforms import (
 )
 from .actions import (
     uax_action_signature,
+    uax_basis_signatures,
     uax_armature_signature,
     uax_fcurve_signature,
     uax_source_name_for_bone,
@@ -59,6 +65,7 @@ from .actions import (
 from .scene import (
     uax_armature_bindings,
     uax_binding_depth,
+    uax_pose_records,
     uax_binding_receives_export_axis,
     uax_view_layer_update,
 )
@@ -67,7 +74,6 @@ from .uax import (
     UAX_CURVE_SCHEMA_DEFS,
     UAX_CURVE_TYPE_NAMES,
     UAX_GRANNY_CHUNK,
-    parse_uax,
     parse_uax_data,
     write_uax_float_curve,
 )
@@ -109,21 +115,25 @@ def set_scene_frame_float(scene, frame: float):
         scene.frame_set(float(frame))
 
 
-def uax_export_transform_error(expected, actual):
+def _linear_components(channels):
+    rotation = channels[:4]
+    length = math.sqrt(sum(v*v for v in rotation))
+    if length < 1e-12:
+        return None
+    rotation = granny_rotation_matrix(tuple(v/length for v in rotation))
+    linear = mat3_mul(rotation, (channels[4:7], channels[7:10], channels[10:13]))
+    return tuple(value for column in zip(*linear) for value in column)
+
+
+def uax_export_transform_error(expected, actual, linear=_linear_components, basis_error=float32_curve_error):
     maximum = 0.0
     for offset in range(0, len(expected), 16):
-        matrices = []
-        for values in (expected, actual):
-            data = values[offset:offset+16]
-            rotation = data[3:7]
-            length = math.sqrt(sum(v*v for v in rotation))
-            if length < 1e-12:
-                return math.inf
-            transform = GrannyTransform(7, data[:3], tuple(v/length for v in rotation),
-                                       tuple(tuple(data[i:i+3]) for i in (7, 10, 13)))
-            matrices.append(granny_transform_rows(transform))
-        maximum = max(maximum, float32_curve_error((v for row in matrices[0] for v in row),
-                                                  (v for row in matrices[1] for v in row)))
+        left = linear(expected[offset+3:offset+16])
+        right = linear(actual[offset+3:offset+16])
+        if left is None or right is None:
+            return math.inf
+        maximum = max(maximum, basis_error(left, right),
+                      float32_curve_error(expected[offset:offset+3], actual[offset:offset+3]))
     return maximum
 
 
@@ -329,6 +339,305 @@ def uax_frame_boundary_times(frames, start, end, fps):
     return result
 
 
+def _sample_timeline(curves, start, end, fps, frame_grid=()):
+    # Key times repeat across bones. Share only the clock probes, never
+    # evaluation results (modifiers and interpolation differ per curve).
+    epsilon = struct.unpack('<f', struct.pack('<f', .0001))[0]
+
+    @lru_cache(maxsize=1024)
+    def edge_probes(frame):
+        bits = struct.unpack('<I', struct.pack('<f', frame))[0]
+        return tuple(struct.unpack('<f', struct.pack('<I', bits+delta))[0]
+                     for delta in (-1, 0, 1) if bits+delta >= 0)
+
+    frames = set(frame_grid) if frame_grid else {start, end}
+    boundary_frames = set()
+    for curve in curves:
+        for points in (curve.keyframe_points, curve.sampled_points):
+            if points:
+                coordinates = array('f', [0]) * (len(points) * 2)
+                points.foreach_get('co', coordinates)
+                frames.update(frame for frame in coordinates[::2] if start <= frame <= end)
+        # Even smooth keys snap inside Blender's exact-key window. Retain
+        # significant edges when a correction envelope is muted or removed.
+        has_envelope = any(modifier.type == 'ENVELOPE' for modifier in curve.modifiers)
+        for key in curve.keyframe_points:
+            for frame in (key.co.x-epsilon, key.co.x+epsilon):
+                probes = edge_probes(frame)
+                values = [curve.evaluate(value) for value in probes] if not has_envelope else ()
+                if has_envelope or max(values)-min(values) > 1e-6:
+                    boundary_frames.update(value for value in probes if start <= value <= end)
+        for modifier in curve.modifiers:
+            if modifier.type != 'ENVELOPE' or modifier.mute:
+                continue
+            for point in modifier.control_points:
+                if start <= point.frame <= end:
+                    boundary_frames.add(float(point.frame))
+    boundary_times = uax_frame_boundary_times(boundary_frames, start, end, fps)
+    breaks = uax_action_break_times(curves, start, end, fps)
+    times = sorted({(frame-start)/fps for frame in frames} | breaks | boundary_times)
+    return times, breaks
+
+
+def _baked_linear_track(name, sampler, start, end, fps, tolerance=1e-5):
+    """Transfer an integer-frame bake directly to a degree-one native curve."""
+    import numpy as np
+
+    if not start.is_integer() or not end.is_integer() or not 16 <= end-start <= 8191:
+        return None
+    frames = np.arange(start, end+1, dtype=np.float32)
+    coords = np.empty((len(frames), 2), dtype=np.float32)
+    modes = np.empty(len(frames), dtype=np.int32)
+    linear = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items['LINEAR'].value
+    coordinates = {}
+    for index, curve in sampler.channels:
+        points = curve.keyframe_points
+        if curve.modifiers or curve.sampled_points or len(points) != len(frames):
+            return None
+        try:
+            points.foreach_get('interpolation', modes)
+        except (TypeError, RuntimeError):
+            if any(key.interpolation != 'LINEAR' for key in points):
+                return None
+        else:
+            if np.any(modes != linear):
+                return None
+        points.foreach_get('co', coords.ravel())
+        if not np.array_equal(coords[:, 0], frames):
+            return None
+        coordinates[index] = coords[:, 1].tolist()
+    if not all(i in coordinates for i in range(3, 7)):
+        return None
+    rotation = np.asarray([coordinates[i] for i in range(3, 7)]).T
+    if not sampler.rigid and any(i not in coordinates or
+                                 np.any(np.abs(np.asarray(coordinates[i])-1) > 5e-5)
+                                 for i in range(7, 10)):
+        return None
+    # Blender interpolates quaternion components before normalization.
+    # Only unit keys in a continuous hemisphere transfer directly.
+    if (np.any(np.abs(np.linalg.norm(rotation, axis=1)-1) > 5e-7)
+            or np.any(np.sum(rotation[1:]*rotation[:-1], axis=1) <= 0)):
+        return None
+    knots = ((frames.astype(float)-start)/fps).astype(np.float32)
+    before_end = np.nextafter(knots[-1], np.float32(0))
+    if not np.isfinite(knots).all() or not np.all(np.diff(knots) > 0) or before_end <= knots[-2]:
+        return None
+    # Keep the authored final pose before the separate native loop marker.
+    knots = np.insert(knots, -1, before_end)
+    values = np.asarray(sampler.transfer_keys(len(frames), coordinates))
+    if not np.isfinite(values).all() or np.max(np.abs(values)) > np.finfo(np.float32).max:
+        raise UgxError(f'Bone {name} has a transform outside the finite float32 range.')
+    dots = np.sum(values[1:, 3:7]*values[:-1, 3:7], axis=1)
+    if sampler.rigid:
+        # A rigid basis preserves the sign of the authored quaternion dot.
+        if np.any(dots <= 0):
+            return None
+    else:
+        # Decomposing an affine basis can reverse a near-half-turn or
+        # introduce shear between keys. Test the actual interpolated pose
+        # before committing this bone to a linear native curve.
+        values[1:, 3:7] *= np.cumprod(np.where(dots < 0, -1, 1))[:, None]
+        midpoints = {i: (np.asarray(keys[:-1]) + keys[1:]) * .5 for i, keys in coordinates.items()}
+        poses = sampler.transfer_keys(len(frames)-1, midpoints)
+        interpolated = (values[:-1]+values[1:]) * .5
+        if any(uax_export_transform_error(pose, row) > tolerance
+               for pose, row in zip(poses, interpolated.tolist())):
+            return None
+    values = np.vstack((values, values[-1]))
+
+    # Round only at the native boundary and retain compact float buffers.
+    def packed(data):
+        result = array('f')
+        result.frombytes(np.ascontiguousarray(data, dtype=np.float32).tobytes())
+        return result
+
+    return dict(name=name, degree=1, knots=packed(knots), position=packed(values[:, :3]),
+                orientation=packed(values[:, 3:7]), scale_shear=packed(values[:, 7:]))
+
+
+def _sample_tracks(names, times, sample, breaks, tolerance=1e-5):
+    """Split fitted poses into compact channels without retaining the span history."""
+    def sample_left(time):
+        if time not in breaks:
+            return None
+        bits = struct.unpack('<I', struct.pack('<f', time))[0]
+        return sample(struct.unpack('<f', struct.pack('<I', bits-1))[0])
+
+    # Keep double precision through fitting and discontinuity comparisons.
+    # Only the native curve writer rounds these values to float32.
+    knots = array('d')
+    tracks = [{'name': name, 'knots': knots, 'degree': 3,
+               'position': array('d'), 'orientation': array('d'), 'scale_shear': array('d')}
+              for name in names]
+
+    def append_control(point):
+        for index, track in enumerate(tracks):
+            offset = index*16
+            track['position'].extend(point[offset:offset+3])
+            track['orientation'].extend(point[offset+3:offset+7])
+            track['scale_shear'].extend(point[offset+7:offset+16])
+
+    rotations = tuple(index*16+3 for index in range(len(tracks)))
+    # Translation changes do not affect a bone's rotation and shear. Reuse
+    # exact repeated bases within this fit; no rounded keys or pose history.
+    linear = lru_cache(maxsize=128)(_linear_components)
+    basis_error = lru_cache(maxsize=128)(float32_curve_error)
+
+    def error(expected, actual):
+        return uax_export_transform_error(expected, actual, linear, basis_error)
+
+    spans = fit_bezier_steps(times, sample, error, rotations,
+                             tolerance=tolerance, sample_left=sample_left, native_clock=True)
+    write_bezier_granny_controls(spans, knots, append_control)
+    if not knots:
+        knots.append(0.)
+        append_control(sample(0.))
+        for track in tracks:
+            track['degree'] = 1
+    return tracks
+
+
+def _relative_position(row, inverse):
+    # Keep the original mat4_mul summation order (including the fourth term).
+    x, y, z, w = row
+    a, b, c, d = inverse
+    return (sum((x*a[0], y*b[0], z*c[0], w*d[0])),
+            sum((x*a[1], y*b[1], z*c[1], w*d[1])),
+            sum((x*a[2], y*b[2], z*c[2], w*d[2])))
+
+
+class _PoseBasis:
+    """Reuse only an unchanged linear transform; always sample translation."""
+
+    __slots__ = ('world_key', 'world_rows', 'parent_key', 'channels')
+
+    def __init__(self):
+        self.world_key = self.world_rows = self.parent_key = self.channels = None
+
+    def world(self, matrix):
+        # Blender matrices store float32. Bitwise keys avoid mathutils' fuzzy
+        # equality and retain the sign of zero at axis reflections.
+        key = struct.pack('=9f', *matrix[0][:3], *matrix[1][:3], *matrix[2][:3])
+        if key != self.world_key:
+            self.world_key = key
+            self.world_rows = blender_matrix_to_game_rows(matrix)
+            self.channels = None
+        else:
+            self.world_rows[3][:3] = blender_to_game_vec3(matrix.translation)
+        return self.world_rows
+
+    def local(self, parent, axis, offset):
+        rows = self.world_rows
+        inverse, key = parent if parent is not None else (None, None)
+        if self.channels is not None and key == self.parent_key:
+            position = _relative_position(rows[3], inverse) if inverse else tuple(rows[3][:3])
+            return position + self.channels
+        local = mat4_mul(rows, inverse) if inverse else [row[:] for row in rows]
+        if axis is not None:
+            linear = mat3_mul([row[:3] for row in local[:3]], axis)
+            for row in range(3):
+                local[row][:3] = linear[row]
+        transform = granny_transform_from_local_rows(local)
+        if offset is not None:
+            transform = granny_unretarget_transform(transform, offset)
+        channels = (*transform.orientation, *(v for row in transform.scale_shear for v in row))
+        if offset is None:
+            self.parent_key = key
+            self.channels = channels
+        return (*transform.position, *channels)
+
+
+def _retained_parent_tracks(animation, armature, action, by_source, sampled, retained, retained_bases):
+    """Keep the native parent chain only where projection can change its shape."""
+    tracks, _ = uax_tracks_for_armature(animation, armature, by_source,
+                                        native_binding=bool(action.get('hwek_uax_native_binding')),
+                                        bound_group_index=action.get('hwek_uax_target_group_index'))
+    by_name = {track.name: track for track in tracks if track.name in retained}
+    looping = bool(action.get('hwek_uax_looping') and animation.accumulation_flags & 5
+                   and animation.duration > 0)
+
+    @lru_cache(maxsize=256)
+    def has_stretch(name):
+        for _, scale in by_name[name].scale_shear_keys:
+            # A uniform scale commutes with the bone's display rotation.
+            if any(abs(scale[i][j] - (scale[0][0] if i == j else 0.)) > 1e-6
+                   for i in range(3) for j in range(3)):
+                return True
+        return False
+
+    needed = set()
+    for binding in sampled:
+        parent = binding.parent
+        chain = []
+        while parent and parent.source_name in by_name:
+            chain.append(parent.source_name)
+            parent = parent.parent
+        if any(map(has_stretch, chain)):
+            needed.update(chain)
+    parents = {name: prepare_uax_track(by_name[name], animation.duration, looping) for name in needed}
+    projected = set(json.loads(action.get('hwek_uax_projected_bones', '[]')))
+    edited = {b.source_name for b in sampled if b.blender_name in projected
+              and b.source_name in retained_bases and b.parent and b.parent.source_name in parents}
+    children = {track.name: prepare_uax_track(track, animation.duration, looping)
+                for track in tracks if track.name in edited}
+    return parents, children
+
+
+def _projected_position_track(armature, binding, tracks, curves, start, end, fps, tolerance):
+    """Invert the import projection for a location-only edit on a retained chain."""
+    import numpy as np
+
+    if len(curves) != 3 or {c.array_index for c in curves} != {0, 1, 2}:
+        return None
+    if any(c.sampled_points or any(m.type != 'ENVELOPE' or m.use_restricted_range for m in c.modifiers)
+           for c in curves):
+        return None
+    ordered, by_bone = [], {}
+    ancestor = binding
+    while ancestor is not None:
+        track = tracks.get(ancestor.source_name)
+        if track is None or any(uax_curve_break_times(keys) for keys in
+                                (track.position_keys, track.rotation_keys, track.scale_shear_keys)):
+            return None
+        ordered.append(ancestor)
+        by_bone[ancestor.blender_name] = track
+        ancestor = ancestor.parent
+    records, axis, _ = uax_pose_records(armature, reversed(ordered), by_bone, by_bone)
+    corrections = {bone.name: correction for _, bone, correction, _, _ in records}
+    sampler = NativePoseBatchSampler.for_rig(records, corrections, axis)
+    name = binding.blender_name
+    if sampler is None or name in sampler.excluded:
+        return None
+    curves = sorted(curves, key=lambda c: c.array_index)
+    times, breaks = _sample_timeline(curves, start, end, fps)
+    times = np.unique(np.asarray(times, dtype=np.float32)).tolist()
+    if breaks or len(times) < 2:
+        return None
+
+    def positions(clocks, left_limit=False):
+        frames = start + clocks*fps
+        edited = np.stack([[curve.evaluate(float(frame)) for frame in frames] for curve in curves], axis=1)
+        # The shared batch fitter expects a quaternion after XYZ. Leave it
+        # at identity: only the position curve will be written.
+        result = np.zeros((len(clocks), 7))
+        result[:, :3] = sampler.native_positions(name, clocks, edited)
+        result[:, 3] = 1.
+        return result
+
+    def error(expected, actual):
+        return np.max(np.abs(expected[:, :3]-actual[:, :3]), axis=1)
+
+    def fitted_spans():
+        # Bound the temporary matrices. Adjacent batches share an endpoint;
+        # only the final writer adds a native end marker.
+        for first in range(0, len(times)-1, 512):
+            yield from fit_bezier_batch_steps(times[first:first+513], positions, error, tolerance=tolerance)
+
+    knots, controls = array('d'), array('d')
+    write_bezier_granny_controls(fitted_spans(), knots, lambda point: controls.extend(point[:3]))
+    return dict(name=binding.source_name, degree=3, knots=knots, position=controls, retain_basis=True)
+
+
 def sample_uax_action(
     armature: bpy.types.Object,
     action: bpy.types.Action,
@@ -336,6 +645,8 @@ def sample_uax_action(
     axis_up: str = "Y",
     source_bones=(),
     preserve_tracks=(),
+    source_animation=None,
+    *, new_clip=False, retained_bases=(),
 ) -> Tuple[float, float, float, List[Dict[str, Any]]]:
     if armature is None or getattr(armature, "type", "") != "ARMATURE":
         raise UgxError("Select an armature with an active action before exporting UAX.")
@@ -377,45 +688,7 @@ def sample_uax_action(
         copied_paths = {pose.path_from_id('location').rsplit('.', 1)[0]
                         for pose in armature.pose.bones if pose.name not in needed_bones}
         curves = [curve for curve in curves if curve.data_path.rsplit('.', 1)[0] not in copied_paths]
-    evaluated_rig = not rig_signature or any(curve.modifiers for curve in curves)
-    frames = set(frame_grid) if evaluated_rig else {start, end}
-    boundary_frames = set()
-    curve_boundaries = {}
-    for curve in curves:
-        local_boundaries = set()
-        for points in (curve.keyframe_points, curve.sampled_points):
-            if points:
-                coordinates = array('f', [0]) * (len(points) * 2)
-                points.foreach_get('co', coordinates)
-                frames.update(frame for frame in coordinates[::2] if start <= frame <= end)
-        # Even smooth keys snap inside Blender's exact-key window. Retain
-        # significant edges when a correction envelope is muted or removed.
-        epsilon = struct.unpack('<f', struct.pack('<f', .0001))[0]
-        has_envelope = any(modifier.type == 'ENVELOPE' for modifier in curve.modifiers)
-        for key in curve.keyframe_points:
-            for frame in (key.co.x-epsilon, key.co.x+epsilon):
-                bits = struct.unpack('<I', struct.pack('<f', frame))[0]
-                probes = [struct.unpack('<f', struct.pack('<I', bits+delta))[0]
-                          for delta in (-1, 0, 1) if bits+delta >= 0]
-                values = [curve.evaluate(value) for value in probes] if not has_envelope else ()
-                if has_envelope or max(values)-min(values) > 1e-6:
-                    local_boundaries.update(value for value in probes if start <= value <= end)
-        for modifier in curve.modifiers:
-            if modifier.type != 'ENVELOPE' or modifier.mute:
-                continue
-            for point in modifier.control_points:
-                if start <= point.frame <= end:
-                    local_boundaries.add(float(point.frame))
-        boundary_frames.update(local_boundaries)
-        curve_boundaries[curve.as_pointer()] = local_boundaries
-    boundary_times = uax_frame_boundary_times(boundary_frames, start, end, fps)
-    breaks = uax_action_break_times(curves, start, end, fps)
-    times = sorted({(frame-start)/fps for frame in frames} | breaks | boundary_times)
     offsets = uax_retarget_offsets(bindings, source_bones)
-    if not bindings:
-        raise UgxError("The selected armature has no bones to export.")
-    if not sampled_bindings:
-        return fps, (end-start)/fps, float(action.get('hwek_uax_oversampling', 1.0)), []
     axis_rows = uax_export_axis_rows(axis_forward, axis_up)
     axis_linear = [row[:3] for row in axis_rows[:3]]
     prepared = {}
@@ -427,84 +700,108 @@ def sample_uax_action(
         import_rest = game_rows_to_blender_matrix(binding.import_world_rows or binding.rest_world_rows)
         prepared[binding.blender_name] = (binding, pose_bone, import_rest.inverted_safe() @ source_rest,
                                          uax_binding_receives_export_axis(binding, by_source))
-    source_entries = {name: [prepared[binding.blender_name] for binding in bindings
-                             if binding.source_name == name] for name in sampled_by_name}
+    source_entries = {name: [] for name in sampled_by_name}
+    for binding in bindings:
+        if binding.source_name in source_entries:
+            source_entries[binding.source_name].append(prepared[binding.blender_name])
     animation_data = armature.animation_data_create()
     previous_action = animation_data.action
     previous_slot = getattr(animation_data, 'action_slot', None)
-    previous_frame = float(getattr(scene, 'frame_current_final', scene.frame_current))
-    animation_data.action = action
-    cache = {}
+    # frame_current_final already includes scene time remapping. Feeding it
+    # back to frame_set would apply the stretch again on every export.
+    previous_frame = scene.frame_current + getattr(scene, 'frame_subframe', 0.)
     current_time = None
     model_matrix = None
     worlds, inverses = {}, {}
+    bases = {name: _PoseBasis() for name in prepared}
+    original_tracks, projected_tracks = {}, {}
+    if source_animation is not None:
+        original_tracks, projected_tracks = _retained_parent_tracks(
+            source_animation, armature, action, by_source, sampled_bindings, preserve_tracks, retained_bases)
+
+    # Keep the original rigid-track path unless a real correction envelope
+    # requires it. A projection on an unrelated sibling is not sufficient.
+    if retained_bases:
+        dense = {curve.data_path.rsplit('.', 1)[0] for curve in curves
+                 if any(m.type == 'ENVELOPE' and m.use_restricted_range for m in curve.modifiers)}
+        retained_bases = {binding.source_name for binding, pose, _, _ in prepared.values()
+                          if binding.source_name in retained_bases
+                          and pose.path_from_id('location').rsplit('.', 1)[0] in dense}
+
+    def native_parent(binding, time):
+        # A retained ancestor can contain shear which Blender's editable TRS
+        # channels cannot represent. Resolve the child against the matrix
+        # actually written to the file, not the projected Blender parent.
+        track = original_tracks.get(binding.source_name)
+        if track is None:
+            return source_world(binding)
+        local = uax_track_local_rows(track, time, binding.rest_local_rows)
+        return mat4_mul(local, native_parent(binding.parent, time)) if binding.parent else local
 
     def source_world(binding):
         rows = worlds.get(binding.blender_name)
         if rows is None:
             _binding, pose_bone, correction, _rotate_axis = prepared[binding.blender_name]
-            rows = blender_matrix_to_game_rows(model_matrix @ pose_bone.matrix @ correction)
+            rows = bases[binding.blender_name].world(model_matrix @ pose_bone.matrix @ correction)
             worlds[binding.blender_name] = rows
         return rows
 
     def sample_pose(time, source_name=None):
         nonlocal current_time, model_matrix
-        cached = cache.setdefault(time, {})
         names = sampled_by_name if source_name is None else (source_name,)
-        missing = [name for name in names if name not in cached]
-        if missing and current_time != time:
+        # The fitter owns probe reuse. Keep only the parent transforms for
+        # this evaluated frame, never a second history of every sampled pose.
+        if current_time != time:
             set_scene_frame_float(scene, start+time*fps)
             uax_view_layer_update()
             model_matrix = ugx_model_matrix(armature)
             current_time = time
             worlds.clear()
             inverses.clear()
-        for name in missing:
+        values = []
+        for name in names:
             previous = None
             for binding, _pose_bone, _correction, rotate_axis in source_entries[name]:
-                rows = source_world(binding)
+                source_world(binding)
                 parent = binding.parent
                 if parent is None and binding.parent_source_name:
                     parent = by_source.get(binding.parent_source_name)
+                relative = None
                 if parent is not None:
-                    if parent.blender_name not in inverses:
-                        inverses[parent.blender_name] = mat4_inverse(source_world(parent))
-                    local = mat4_mul(rows, inverses[parent.blender_name])
-                else:
-                    local = [row[:] for row in rows]
-                if rotate_axis:
-                    linear = mat3_mul([row[:3] for row in local[:3]], axis_linear)
-                    for row in range(3):
-                        local[row][:3] = linear[row]
-                transform = granny_transform_from_local_rows(local)
-                offset = offsets.get(binding.blender_name)
-                if offset is not None:
-                    transform = granny_unretarget_transform(transform, offset)
-                components = (*transform.position, *transform.orientation, *(v for row in transform.scale_shear for v in row))
+                    relative = inverses.get(parent.blender_name)
+                    if relative is None:
+                        inverse = mat4_inverse(native_parent(parent, time) if original_tracks else source_world(parent))
+                        # The inverse's upper 3x3 alone contributes to the local
+                        # basis. Translation uses the full inverse every time.
+                        key = struct.pack('=9d', *inverse[0][:3], *inverse[1][:3], *inverse[2][:3])
+                        relative = inverses[parent.blender_name] = inverse, key
+                components = bases[binding.blender_name].local(
+                    relative, axis_linear if rotate_axis else None, offsets.get(binding.blender_name))
                 if previous is not None:
                     if uax_export_transform_error(previous[0], components) > 1e-5:
                         raise UgxError(f'Bones {previous[1]} and {binding.blender_name} animate differently under the same native '
                                        f'name {name!r}. Give them distinct bone names to animate them independently.')
                 else:
                     previous = (components, binding.blender_name)
-            cached[name] = previous[0]
-        return cached[source_name] if source_name is not None else tuple(
-            value for name in sampled_by_name for value in cached[name])
+            values.extend(previous[0])
+        return tuple(values)
     try:
-        def sample_left(time, source_name=None):
-            if time not in breaks:
-                return None
-            bits = struct.unpack('<I', struct.pack('<f', time))[0]
-            return sample_pose(struct.unpack('<f', struct.pack('<I', bits-1))[0], source_name)
+        animation_data.action = action
         tracks = []
         local_samplers = {}
         layers = getattr(action, 'layers', ())
         simple_action = (not layers or (len(layers) == 1 and len(layers[0].strips) == 1
                          and len(layers[0].strips[0].channelbags) == 1))
-        # Unrestricted envelope correction stays within its F-curve and adds
-        # no dependencies between bones.
+        # Restricted envelopes only stay out of the timeline if the native
+        # basis is preserved and the local translation is independent.
+        retained_paths = {pose.path_from_id(field)
+                          for binding, pose, _, _ in prepared.values()
+                          if binding.source_name in retained_bases
+                          for field in ('rotation_quaternion', 'scale')}
         independent_tracks = (bool(rig_signature) and simple_action and not offsets
-                              and not any(any(modifier.type != 'ENVELOPE' or modifier.use_restricted_range
+                              and scene.render.frame_map_old == scene.render.frame_map_new
+                              and not any(any(modifier.type != 'ENVELOPE' or
+                                              (modifier.use_restricted_range and curve.data_path not in retained_paths)
                                               for modifier in curve.modifiers)
                                           or curve.mute or not curve.is_valid or curve.is_empty
                                           or (curve.group and curve.group.mute)
@@ -546,61 +843,62 @@ def sample_uax_action(
                         left = (mirror @ parent_correction.inverted_safe() @
                                 bone.parent.matrix_local.inverted_safe() @ bone.matrix_local)
                     sampler = local_export_channel_sampler(left, correction @ mirror, pose, bone_curves[name])
-                    if sampler is None:
-                        # Evaluated bone matrices still have independent key
-                        # grids under standard inheritance and an unconstrained rig.
+                    # Imported tracks can share a retained parent transform.
+                    # Preserve the original pose solver for the entire edit
+                    # if any of these bindings requires the evaluated path.
+                    if not new_clip and (sampler is None or
+                                         (not sampler.rigid and binding.source_name not in retained_bases)):
                         local_samplers.clear()
                         break
-                    local_samplers[binding.source_name] = sampler
+                    if sampler is not None:
+                        local_samplers[binding.source_name] = sampler
         if independent_tracks:
             for binding in sampled_bindings:
                 name = binding.source_name
                 local_curves = bone_curves[binding.blender_name]
-                local_frames = {start, end}
-                for curve in local_curves:
-                    for points in (curve.keyframe_points, curve.sampled_points):
-                        local_frames.update(float(key.co[0]) for key in points if start <= key.co[0] <= end)
-                local_breaks = uax_action_break_times(local_curves, start, end, fps)
-                local_boundaries = set().union(*(curve_boundaries[curve.as_pointer()] for curve in local_curves))
-                local_boundary_times = uax_frame_boundary_times(local_boundaries, start, end, fps)
-                local_times = sorted({(frame-start)/fps for frame in local_frames} | local_breaks | local_boundary_times)
                 sampler = local_samplers.get(name)
+                tolerance = 1e-5/math.sqrt(1+uax_binding_depth(binding, by_source))
+                if name in projected_tracks:
+                    position = [c for c in local_curves if c.data_path.endswith('.location')]
+                    chain = dict(original_tracks)
+                    chain[name] = projected_tracks[name]
+                    track = _projected_position_track(armature, binding, chain, position,
+                                                      start, end, fps, tolerance)
+                    if track is not None:
+                        tracks.append(track)
+                        continue
+                if (name in retained_bases and sampler is not None
+                        and not (binding.parent and binding.parent.source_name in original_tracks)):
+                    # The local sampler excludes translated correction bases.
+                    # Sample only the position, copying both native basis curves.
+                    position = [c for c in local_curves if c.data_path.endswith('.location')]
+                    if len(position) == 3 and not any(c.modifiers for c in position):
+                        times, breaks = _sample_timeline(position, start, end, fps)
+
+                        def location_only(time):
+                            frame = uax_scene_evaluation_frame(start+time*fps)
+                            return (*sampler.position(frame), 0., 0., 0., 1.,
+                                    1., 0., 0., 0., 1., 0., 0., 0., 1.)
+
+                        track, = _sample_tracks((name,), times, location_only, breaks, tolerance)
+                        track['retain_basis'] = True
+                        tracks.append(track)
+                        continue
+                if new_clip and sampler is not None:
+                    track = _baked_linear_track(name, sampler, start, end, fps, tolerance)
+                    if track is not None:
+                        tracks.append(track)
+                        continue
+                local_times, local_breaks = _sample_timeline(local_curves, start, end, fps)
                 def sample_local(time):
-                    if sampler is None:
+                    if sampler is None or (binding.parent and binding.parent.source_name in original_tracks):
                         return sample_pose(time, name)
                     return sampler(uax_scene_evaluation_frame(start+time*fps))
-                def sample_local_left(time):
-                    if time not in local_breaks:
-                        return None
-                    bits = struct.unpack('<I', struct.pack('<f', time))[0]
-                    return sample_local(struct.unpack('<f', struct.pack('<I', bits-1))[0])
-                spans = [span for span in fit_bezier_steps(
-                    local_times, sample_local, uax_export_transform_error, (3,), tolerance=1e-5/math.sqrt(1+uax_binding_depth(binding, by_source)),
-                    sample_left=sample_local_left, native_clock=True) if span is not None]
-                if spans:
-                    knots, controls = bezier_granny_controls(spans)
-                    degree = 3
-                else:
-                    knots, controls, degree = [0.0], [sample_local(0.0)], 1
-                tracks.append({'name': name, 'knots': knots, 'degree': degree,
-                               'position': [v for point in controls for v in point[:3]],
-                               'orientation': [v for point in controls for v in point[3:7]],
-                               'scale_shear': [v for point in controls for v in point[7:16]]})
+                tracks.extend(_sample_tracks((name,), local_times, sample_local, local_breaks, tolerance))
         else:
-            spans = [span for span in fit_bezier_steps(times, sample_pose, uax_export_transform_error,
-                                                      tuple(index*16+3 for index in range(len(sampled_bindings))),
-                                                      sample_left=sample_left, native_clock=True) if span is not None]
-            if spans:
-                knots, controls = bezier_granny_controls(spans)
-                degree = 3
-            else:
-                knots, controls, degree = [0.0], [sample_pose(0.0)], 1
-            for index, binding in enumerate(sampled_bindings):
-                offset = index*16
-                tracks.append({'name': binding.source_name, 'knots': knots, 'degree': degree,
-                               'position': [v for point in controls for v in point[offset:offset+3]],
-                               'orientation': [v for point in controls for v in point[offset+3:offset+7]],
-                               'scale_shear': [v for point in controls for v in point[offset+7:offset+16]]})
+            evaluated_rig = not rig_signature or any(curve.modifiers for curve in curves)
+            times, breaks = _sample_timeline(curves, start, end, fps, frame_grid if evaluated_rig else ())
+            tracks = _sample_tracks(sampled_by_name, times, sample_pose, breaks)
     finally:
         animation_data.action = previous_action
         if previous_action is not None and previous_slot is not None:
@@ -854,6 +1152,8 @@ def patch_imported_uax_animation(
         if name in preserve_tracks:
             continue
         for variant_offset, curve_field in ((track_offset + 12, "orientation"), (track_offset + 28, "position"), (track_offset + 44, "scale_shear")):
+            if track.get('retain_basis') and curve_field != 'position':
+                continue
             curve_offset = write_uax_float_curve(writer, track["knots"], track[curve_field], track.get("degree", 1))
             struct.pack_into("<QQ", writer.data, variant_offset, curve_types[UAX_CURVE_TYPE_NAMES[writer.data[curve_offset]]], curve_offset)
     new_tracks = [track for track in tracks if str(track["name"]) not in assigned]
@@ -910,9 +1210,41 @@ def prepare_uax_export(armature, action, path, axis_forward="Z", axis_up="Y", *,
             payload = original
         else:
             payload = convert_uax(EcfFile.parse(payload), to_xbox=True)
-            parse_uax_data(path, payload)
+            converted = parse_uax_data(path, payload)
+            if len(converted.granny_info.animations) != 1:
+                raise UgxError('Converted UAX must contain exactly one animation.')
         result["bytes"] = len(payload)
     return payload, result
+
+
+def _verify_written_tracks(payload, group, tracks):
+    """Read back one generated curve at a time, checking every float32 value."""
+    data = EcfFile.parse(payload).chunks[UAX_GRANNY_CHUNK].data
+    count, start = grx_array_header(data, group.offset+20)
+    if count != len(tracks):
+        raise UgxError("Generated UAX transform track count changed.")
+    fields = ((12, "orientation", 4), (28, "position", 3), (44, "scale_shear", 9))
+    for index, track in enumerate(tracks):
+        offset = start + index*GRX_TRANSFORM_TRACK_SIZE
+        name = grx_cstring(data, grx_u64(data, offset))
+        if name != track["name"]:
+            raise UgxError("Generated UAX transform track order changed.")
+        knots = array('f', track["knots"])
+        for field, key, width in fields:
+            curve = grx_curve_info(data, offset+field)
+            expected = array('f', track[key])
+            controls = array('f', curve.fields.get("Controls", ()))
+            if curve.header_format == 3:
+                valid = (curve.type_name == UAX_CURVE_TYPE_NAMES[3] and curve.header_degree == 0
+                         and len(knots) > 0 and len(controls) == width and controls*len(knots) == expected)
+            else:
+                valid = (curve.header_format == 1 and curve.type_name == UAX_CURVE_TYPE_NAMES[1]
+                         and curve.header_degree == track["degree"] and len(knots) > 0
+                         and len(controls) == width*len(knots)
+                         and array('f', curve.fields.get("Knots", ())) == knots
+                         and controls == expected)
+            if not valid:
+                raise UgxError(f'Generated UAX changed the {key} curve on track {name}.')
 
 
 def _prepare_uax_export(armature, action, path, axis_forward, axis_up, source):
@@ -967,8 +1299,11 @@ def _prepare_uax_export(armature, action, path, axis_forward, axis_up, source):
     if action.get('hwek_uax_pending'):
         finish_pending_uax_action(action)
         return _prepare_uax_export(armature, action, path, axis_forward, axis_up, source)
-    source_info = parse_uax_data(path, source).granny_info if source else None
+    # Sampling needs the source skeleton and duration, not a second, fully
+    # decoded copy of every animation in the imported container.
+    source_info = parse_uax_data(path, source, decode_animation_curves=False).granny_info if source else None
     preserve_tracks = []
+    retained_bases = set()
     fps = uax_export_action_fps(action, bpy.context.scene)
     if source_info is not None:
         animation_index = int(action.get('hwek_uax_source_animation_index', 0))
@@ -983,28 +1318,54 @@ def _prepare_uax_export(armature, action, path, axis_forward, axis_up, source):
             original_signatures = json.loads(action.get("hwek_uax_import_track_signatures", "{}"))
             preserve_tracks = [name for name, value in uax_track_action_signatures(action, armature, curve_signatures).items()
                                if value and value == original_signatures.get(name)]
+            saved = action.get('hwek_uax_import_basis_signatures')
+            if saved:
+                imported = json.loads(saved)
+                current = uax_basis_signatures(action, armature, curve_signatures)
+                group = action.get('hwek_uax_target_group_index')
+                if isinstance(group, int) and 0 <= group < len(animation.track_groups):
+                    retained_bases = {track.name for track in animation.track_groups[group].transform_tracks
+                                      if current.get(track.name) and current[track.name] == imported.get(track.name)}
+    source_animation = None
+    # Only partial edits of a sheared, non-retargeted rig need the original
+    # parent curves. Keep ordinary and byte-preserving exports metadata-only.
+    if (preserve_tracks and not source_info.bones and len(preserve_tracks) < len(armature.data.bones)
+            and action.get('hwek_uax_editable_decompose_error', 0.) > 1e-5):
+        source_animation = parse_uax_data(path, source).granny_info.animations[animation_index]
     fps, duration, oversampling, tracks = sample_uax_action(armature, action, axis_forward, axis_up,
-                                                          source_info.bones if source_info else (), preserve_tracks)
+                                                          source_info.bones if source_info else (), preserve_tracks,
+                                                          source_animation, new_clip=not source, retained_bases=retained_bases)
     if source:
         payload = patch_imported_uax_animation(source, action, tracks, fps, duration, oversampling, preserve_tracks,
                                                uax_track_group_name(action, armature))
     else:
         granny = build_uax_granny_info_chunk(path, armature, action, fps, duration, oversampling, tracks)
         payload = build_ecf_file([(UAX_GRANNY_CHUNK, granny)], file_id=UAX_FILE_ID)
-    parsed = parse_uax_data(path, payload)
+        del granny
+    # Native edits can contain other curve families. Keep their full decode.
+    expected_names = {str(track["name"]) for track in tracks}
+    track_count = len(tracks)
+    sample_count = max((len(track["knots"]) for track in tracks), default=0)
+    if source:
+        del tracks
+    parsed = parse_uax_data(path, payload, decode_animation_curves=bool(source))
     if len(parsed.granny_info.animations) != 1:
         raise UgxError("Generated UAX did not reparse with exactly one animation.")
     animation = parsed.granny_info.animations[0]
-    expected_names = [str(track["name"]) for track in tracks]
-    if any(name not in animation.transform_track_names for name in expected_names):
+    if not expected_names.issubset(animation.transform_track_names):
         raise UgxError("Generated UAX did not preserve the armature transform-track order.")
-    if any(not track.rotation_keys or not track.position_keys or not track.scale_shear_keys for track in animation.transform_tracks if track.name in expected_names):
+    if not source:
+        if len(animation.track_groups) != 1:
+            raise UgxError("Generated UAX must contain exactly one track group.")
+        _verify_written_tracks(payload, animation.track_groups[0], tracks)
+    elif any(not track.rotation_keys or not track.position_keys or not track.scale_shear_keys
+             for track in animation.transform_tracks if track.name in expected_names):
         raise UgxError("Generated UAX did not preserve all sampled transform curves.")
     if not source and parsed.granny_info.from_file_name.lower() != "gr2ugx":
         raise UgxError("Written UAX does not contain HWDE's required gr2ugx source marker.")
     return payload, {
-        "tracks": len(animation.track_groups[int(action.get('hwek_uax_target_group_index', 0))].transform_tracks) if source else len(tracks),
-        "samples": len(tracks[0]["knots"]) if tracks else 0,
+        "tracks": len(animation.track_groups[int(action.get('hwek_uax_target_group_index', 0))].transform_tracks) if source else track_count,
+        "samples": sample_count,
         "fps": fps,
         "duration": duration,
         "bytes": len(payload),
@@ -1022,9 +1383,7 @@ def export_uax(
     xbox360=None,
 ) -> Dict[str, Any]:
     payload, result = prepare_uax_export(armature, action, path, axis_forward, axis_up, xbox360=xbox360)
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, 'wb') as handle:
-        handle.write(payload)
-    if result['samples'] and len(parse_uax(path).granny_info.animations) != 1:
-        raise UgxError('Written UAX failed its on-disk reparse check.')
+    # Generated tracks were fully decoded above. Compare the staged file
+    # byte-for-byte before replacement instead of decoding every curve again.
+    write_ugx_export_files([(path, payload)], verify_staged=True)
     return result

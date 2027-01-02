@@ -6,7 +6,7 @@ import json
 import math
 from ..errors import UgxError
 from .data import UgxModel
-from .mesh import mesh_int_attribute, mesh_uv_data, mesh_uv_value, object_vertex_game_position
+from .mesh import MeshPositionReader, mesh_int_attribute, mesh_uv_data, mesh_uv_value
 from .metadata import section_entry_source_index, section_metadata_value
 from .scene import ugx_armature_for
 
@@ -50,18 +50,30 @@ def validate_ugx_export_meshes(objects: List[bpy.types.Object], source_model: Op
                 continue
         source_indices = mesh_int_attribute(mesh, "UGX_SourceVertex") if source_model is not None else None
         mesh.calc_loop_triangles()
-        rendered_vertices = {int(index) for tri in mesh.loop_triangles for index in tri.vertices}
-        rendered_loops = {int(index) for tri in mesh.loop_triangles for index in tri.loops}
+        # Dense Blender indices need one byte apiece, not a set of Python
+        # integers. Leave loose geometry out of both validation passes.
+        rendered_vertices = bytearray(len(mesh.vertices))
+        rendered_loops = bytearray(len(mesh.loops))
+        for tri in mesh.loop_triangles:
+            for index in tri.vertices:
+                rendered_vertices[index] = 1
+            for index in tri.loops:
+                rendered_loops[index] = 1
         for poly in mesh.polygons:
             material_index = int(poly.material_index)
             if material_index < 0 or material_index >= max(1, len(mesh.materials)):
                 raise UgxError(f"Mesh {obj.name!r} face {poly.index} references missing material slot {material_index}.")
-        for vertex_index in rendered_vertices:
-            if not all(math.isfinite(value) for value in object_vertex_game_position(obj, vertex_index)):
+        positions = MeshPositionReader(obj)
+        for vertex_index, rendered in enumerate(rendered_vertices):
+            if not rendered:
+                continue
+            if not all(math.isfinite(value) for value in positions.position(vertex_index)):
                 raise UgxError(f"Mesh {obj.name!r} vertex {vertex_index} has a non-finite position.")
         for layer in mesh.uv_layers:
             uv_data, uv_property = mesh_uv_data(mesh, layer)
-            for loop_index in rendered_loops:
+            for loop_index, rendered in enumerate(rendered_loops):
+                if not rendered:
+                    continue
                 if not all(math.isfinite(value) for value in mesh_uv_value(uv_data, uv_property, loop_index)):
                     raise UgxError(f"Mesh {obj.name!r} UV layer {layer.name!r} corner {loop_index} has a non-finite UV.")
         armature = ugx_armature_for(obj)
@@ -75,7 +87,9 @@ def validate_ugx_export_meshes(objects: List[bpy.types.Object], source_model: Op
         explicit_rigid_bone = str(obj.get("hwek_ugx_rigid_bone_name", "")).strip() or str(obj.parent_bone).strip()
         if explicit_rigid_bone and explicit_rigid_bone not in bone_names:
             raise UgxError(f"Mesh {obj.name!r} references missing rigid bone {explicit_rigid_bone!r}.")
-        for vertex_index in rendered_vertices:
+        for vertex_index, rendered in enumerate(rendered_vertices):
+            if not rendered:
+                continue
             influences = 0
             unknown_bones = []
             for group in mesh.vertices[vertex_index].groups:

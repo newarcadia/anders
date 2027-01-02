@@ -51,13 +51,16 @@ def selected_section_required_bone_indices(model: UgxModel, section_indices: Ite
             continue
         if not is_no_rigid_bone_index(section.rigid_bone_index):
             required.add(int(section.rigid_bone_index))
+        encoded = set()
         for vertex in section.vertices:
             for local_bone, weight in zip(vertex.bone_indices, vertex.bone_weights):
                 if weight <= 0.00001:
                     continue
-                bone_index = vertex_group_from_source_bone(section, int(local_bone), len(model.bones))
-                if bone_index is not None:
-                    required.add(bone_index)
+                encoded.add(int(local_bone))
+        for bone in encoded:
+            bone_index = vertex_group_from_source_bone(section, bone, len(model.bones))
+            if bone_index is not None:
+                required.add(bone_index)
     return sorted(index for index in required if 0 <= index < len(model.bones))
 
 
@@ -88,9 +91,12 @@ def transform_model_point_to_bone(
     inverse_world: List[List[float]],
 ) -> Tuple[float, float, float]:
     value = (float(position[0]), float(position[1]), float(position[2]), 1.0)
-    return tuple(
-        sum(value[row] * float(inverse_world[row][column]) for row in range(4))
-        for column in range(3)
+    x, y, z, w = value
+    r0, r1, r2, r3 = inverse_world
+    return (
+        sum((x * float(r0[0]), y * float(r1[0]), z * float(r2[0]), w * float(r3[0]))),
+        sum((x * float(r0[1]), y * float(r1[1]), z * float(r2[1]), w * float(r3[1]))),
+        sum((x * float(r0[2]), y * float(r1[2]), z * float(r2[2]), w * float(r3[2]))),
     )
 
 

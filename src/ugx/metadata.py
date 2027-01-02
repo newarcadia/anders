@@ -63,8 +63,8 @@ def build_section_entry(section: Section, source_section_index: int, vertex_star
     }
 
 
-def apply_common_import_metadata(obj: bpy.types.Object, model: UgxModel, import_id: str, total_lods: int):
-    set_ugx_source_metadata(obj, model.path, model.original_bytes)
+def apply_common_import_metadata(obj: bpy.types.Object, model: UgxModel, import_id: str, total_lods: int, digest=None):
+    set_ugx_source_metadata(obj, model.path, model.original_bytes, digest)
     obj["hwek_ugx_cache_version"] = model.cache_version
     if model.xbox360:
         obj["hwek_ugx_xbox360"] = True

@@ -39,22 +39,16 @@ def game_rows_to_blender_matrix(rows: List[List[float]]) -> Matrix:
 
 def granny_transform_from_local_rows(rows: List[List[float]]) -> GrannyTransform:
     """Encode a row-vector local matrix as Granny.bt's granny_transform."""
-    basis = Matrix(tuple(
-        tuple(float(rows[row][column]) for column in range(3))
-        for row in range(3)
-    )).transposed()
+    basis = Matrix((rows[0][:3], rows[1][:3], rows[2][:3])).transposed()
     orientation = basis.to_quaternion().normalized()
     rotation = orientation.to_matrix()
     scale_shear_matrix = rotation.inverted() @ basis
     position = tuple(float(rows[3][axis]) for axis in range(3))
-    scale_shear = tuple(
-        tuple(float(scale_shear_matrix[row][column]) for column in range(3))
-        for row in range(3)
-    )
+    scale_shear = tuple(map(tuple, scale_shear_matrix))
     flags = 0
     # Native flags select which stored components contribute to the bind pose.
     # Even a small nonidentity value must stay active.
-    if any(component != 0.0 for component in position):
+    if position != (0.0, 0.0, 0.0):
         flags |= 0x1
     if (
         float(orientation.x) != 0.0
@@ -63,11 +57,7 @@ def granny_transform_from_local_rows(rows: List[List[float]]) -> GrannyTransform
         or abs(float(orientation.w)) != 1.0
     ):
         flags |= 0x2
-    if any(
-        scale_shear[row][column] != (1.0 if row == column else 0.0)
-        for row in range(3)
-        for column in range(3)
-    ):
+    if scale_shear != ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)):
         flags |= 0x4
     return GrannyTransform(
         flags,

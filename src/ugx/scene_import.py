@@ -1,12 +1,14 @@
 """Create Blender armatures and meshes from native model records."""
 
 from typing import Any, Dict, List, Optional, Tuple
+from itertools import chain
 import bpy
 import hashlib
 import json
 import os
 import numpy as np
 from ..errors import UgxError
+from ..formats.binary import sha256_bytes
 from ..materials.assignment import make_material
 from ..materials.player_color import initialize_ugx_player_color
 from .skeleton_scene import TRACK_MASK_PROPERTIES
@@ -107,6 +109,34 @@ def create_armature(model: UgxModel, collection) -> Optional[bpy.types.Object]:
     return arm_obj
 
 
+def _assign_section_weights(groups, section, base):
+    group_count = len(groups)
+    rigid = vertex_group_from_section_bone(section, section.rigid_bone_index, group_count)
+    if rigid is not None and (section.rigid_only or not any(
+            weight > 0.0 for vertex in section.vertices for weight in vertex.bone_weights)):
+        groups[rigid].add(list(range(base, base + len(section.vertices))), 1.0, 'ADD')
+        return
+
+    # Blender accepts many vertex indices per assignment. Keep each influence
+    # slot separate so repeated bones still accumulate in native order.
+    palette = {}
+    chunk_size = 4096
+    for start in range(0, len(section.vertices), chunk_size):
+        batches = {}
+        for index, vertex in enumerate(section.vertices[start:start+chunk_size], base+start):
+            for slot, (bone, weight) in enumerate(zip(vertex.bone_indices, vertex.bone_weights)):
+                if weight <= 0.0:
+                    continue
+                if bone not in palette:
+                    palette[bone] = vertex_group_from_source_bone(section, bone, group_count)
+                group = palette[bone]
+                if group is not None:
+                    batches.setdefault(slot, {}).setdefault((group, weight), []).append(index)
+        for slot in sorted(batches):
+            for (group, weight), indices in batches[slot].items():
+                groups[group].add(indices, weight, 'ADD')
+
+
 def create_imported_mesh_object(
     model: UgxModel,
     collection: bpy.types.Collection,
@@ -124,47 +154,26 @@ def create_imported_mesh_object(
     has_tangents: bool,
     has_uv1: bool,
     has_uv2: bool,
+    source_digest=None,
 ) -> bpy.types.Object:
-    positions: List[Tuple[float, float, float]] = []
-    normals: List[Tuple[float, float, float]] = []
-    tangents: List[Tuple[float, float, float]] = []
-    bitangent_signs: List[float] = []
-    colors = []
+    vertices = []
     has_colors = any(layout_for(model.sections[index].layout, 'D') is not None for index in section_indices)
-    uvs: List[Tuple[float, float]] = []
-    uv1s: List[Tuple[float, float]] = []
-    uv2s: List[Tuple[float, float]] = []
     faces: List[Tuple[int, int, int]] = []
     face_materials: List[int] = []
     face_sections: List[int] = []
     source_vertices: List[int] = []
     section_vertex_offsets: Dict[int, int] = {}
-    section_face_offsets: Dict[int, int] = {}
-    section_face_counts: Dict[int, int] = {}
     section_entries: List[Dict[str, Any]] = []
     section_ranges = source_vertex_section_ranges(model)
 
     for section_index in section_indices:
         section = model.sections[section_index]
         section_start, _ = section_ranges[section_index]
-        vertex_start = len(positions)
+        vertex_start = len(vertices)
         face_start = len(faces)
         section_vertex_offsets[section_index] = vertex_start
-        section_face_offsets[section_index] = face_start
-        for local_index, vertex in enumerate(section.vertices):
-            positions.append(game_to_blender_vec3(vertex.pos))
-            normals.append(game_to_blender_vec3(vertex.normal))
-            if has_colors:
-                colors.append(vertex.color)
-            if has_tangents:
-                tangents.append(game_to_blender_vec3(vertex.tangent))
-                bitangent_signs.append(float(vertex.bitangent_sign))
-            uvs.append(game_to_blender_uv_for_version(vertex.uv0, model.cache_version))
-            if has_uv1:
-                uv1s.append(game_to_blender_uv_for_version(vertex.uv1, model.cache_version))
-            if has_uv2:
-                uv2s.append(game_to_blender_uv_for_version(vertex.uv2, model.cache_version))
-            source_vertices.append(section_start + local_index)
+        vertices.extend(section.vertices)
+        source_vertices.extend(range(section_start, section_start + len(section.vertices)))
         base = vertex_start
         for i in range(0, len(section.indices) - 2, 3):
             a, b, c = section.indices[i], section.indices[i + 1], section.indices[i + 2]
@@ -173,15 +182,15 @@ def create_imported_mesh_object(
                 face_materials.append(max(0, section.material_index))
                 face_sections.append(section_index)
         face_count = len(faces) - face_start
-        section_face_counts[section_index] = face_count
         section_entries.append(build_section_entry(section, section_index, vertex_start, len(section.vertices), face_start, face_count))
 
     mesh = bpy.data.meshes.new(name + "_mesh")
-    mesh.from_pydata(positions, [], faces)
+    mesh.from_pydata([game_to_blender_vec3(v.pos) for v in vertices], [], faces)
+    del faces
     mesh.update()
-    if colors:
+    if has_colors and vertices:
         color = mesh.color_attributes.new(name='Color', type='FLOAT_COLOR', domain='POINT')
-        color.data.foreach_set('color', np.asarray(colors, dtype=np.float32).ravel())
+        color.data.foreach_set('color', np.fromiter(chain.from_iterable(v.color for v in vertices), dtype=np.float32))
     obj = bpy.data.objects.new(name, mesh)
     collection.objects.link(obj)
 
@@ -209,32 +218,39 @@ def create_imported_mesh_object(
         except Exception:
             obj["hwek_ugx_section_attr_note"] = "Face section attribute API unavailable in this Blender build."
 
-    if positions and hasattr(mesh, "attributes"):
+    if vertices and hasattr(mesh, "attributes"):
         try:
             source_attr = mesh.attributes.new("UGX_SourceVertex", "INT", "POINT")
             source_attr.data.foreach_set('value', source_vertices)
         except Exception:
             obj["hwek_ugx_source_vertex_attr_note"] = "Point source-vertex attribute API unavailable in this Blender build."
 
-    for layer_name, layer_uvs in (("UV0", uvs), ("UV1", uv1s), ("UV2", uv2s)):
-        if layer_uvs and mesh.polygons:
+    # Expand only one layer at a time; all UV sets use the same corner order.
+    if vertices and mesh.polygons:
+        corners = mesh_buffer(mesh.loops, 'vertex_index', dtype=np.int32)
+        for layer_name, enabled in (('UV0', True), ('UV1', has_uv1), ('UV2', has_uv2)):
+            if not enabled:
+                continue
             layer = mesh.uv_layers.new(name=layer_name)
             uv_attribute = mesh.attributes.get(layer.name) if hasattr(mesh, "attributes") else None
-            corners = mesh_buffer(mesh.loops, 'vertex_index', dtype=np.int32)
-            values = np.asarray(layer_uvs, dtype=np.float32)[corners].ravel()
+            field = layer_name.lower()
+            uvs = (game_to_blender_uv_for_version(getattr(v, field), model.cache_version) for v in vertices)
+            values = np.fromiter(chain.from_iterable(uvs), dtype=np.float32).reshape((-1, 2))[corners]
             if uv_attribute is not None:
-                uv_attribute.data.foreach_set('vector', values)
+                uv_attribute.data.foreach_set('vector', values.ravel())
             else:
-                layer.data.foreach_set('uv', values)
+                layer.data.foreach_set('uv', values.ravel())
+            del values
 
-    if normals and len(normals) == len(positions):
+    if vertices:
+        normals = [game_to_blender_vec3(v.normal) for v in vertices]
         # UGX carries authored per-vertex normals.  Blender leaves faces created
         # by from_pydata() flat-shaded, which makes the viewport ignore those
         # normals even after installing them as custom split normals.
         mesh.polygons.foreach_set('use_smooth', np.ones(len(mesh.polygons), dtype=np.bool_))
         try:
             normal_attr = mesh.attributes.new("UGX_Normal", "FLOAT_VECTOR", "POINT")
-            normal_attr.data.foreach_set('vector', np.asarray(normals, dtype=np.float32).ravel())
+            normal_attr.data.foreach_set('vector', np.fromiter(chain.from_iterable(normals), dtype=np.float32))
         except Exception:
             obj["hwek_ugx_normal_attr_note"] = "Point normal attribute API unavailable in this Blender build."
         try:
@@ -243,19 +259,23 @@ def create_imported_mesh_object(
         except Exception:
             obj["hwek_ugx_normal_note"] = "Custom normal API unavailable in this Blender build."
 
-    if tangents and len(tangents) == len(positions) and hasattr(mesh, "attributes"):
+        del normals
+
+    if vertices and has_tangents and hasattr(mesh, "attributes"):
         try:
             tangent_attr = mesh.attributes.new("UGX_Tangent", "FLOAT_VECTOR", "POINT")
-            tangent_attr.data.foreach_set('vector', np.asarray(tangents, dtype=np.float32).ravel())
+            tangents = (game_to_blender_vec3(v.tangent) for v in vertices)
+            tangent_attr.data.foreach_set('vector', np.fromiter(chain.from_iterable(tangents), dtype=np.float32))
         except Exception:
             obj["hwek_ugx_tangent_attr_note"] = "Point tangent attribute API unavailable in this Blender build."
         try:
             sign_attr = mesh.attributes.new("UGX_BitangentSign", "FLOAT", "POINT")
-            sign_attr.data.foreach_set('value', bitangent_signs)
+            signs = np.fromiter((v.bitangent_sign for v in vertices), dtype=np.float32)
+            sign_attr.data.foreach_set('value', signs)
         except Exception:
             obj["hwek_ugx_bitangent_sign_attr_note"] = "Point bitangent-sign attribute API unavailable in this Blender build."
 
-    apply_common_import_metadata(obj, model, import_id, total_objects)
+    apply_common_import_metadata(obj, model, import_id, total_objects, source_digest)
     obj["hwek_ugx_lod_index"] = lod_index
     obj["hwek_ugx_mesh_index"] = mesh_index
     obj["hwek_ugx_mesh_name"] = mesh_name
@@ -271,21 +291,7 @@ def create_imported_mesh_object(
         for bone in ugx_ordered_armature_bones(arm_obj):
             obj.vertex_groups.new(name=bone.name)
         for section_index in section_indices:
-            section = model.sections[section_index]
-            base = section_vertex_offsets[section_index]
-            has_skin_weights = any(any(weight > 0.0 for weight in vertex.bone_weights) for vertex in section.vertices)
-            rigid_group = vertex_group_from_section_bone(section, section.rigid_bone_index, len(obj.vertex_groups))
-            if rigid_group is not None and (section.rigid_only or not has_skin_weights):
-                group = obj.vertex_groups[rigid_group]
-                group.add(list(range(base, base + len(section.vertices))), 1.0, "ADD")
-                continue
-            for vertex_index, vertex in enumerate(section.vertices):
-                for local_bone, weight in zip(vertex.bone_indices, vertex.bone_weights):
-                    if weight <= 0.0:
-                        continue
-                    bone_index = vertex_group_from_source_bone(section, local_bone, len(obj.vertex_groups))
-                    if bone_index is not None:
-                        obj.vertex_groups[bone_index].add([base + vertex_index], weight, "ADD")
+            _assign_section_weights(obj.vertex_groups, model.sections[section_index], section_vertex_offsets[section_index])
         modifier = obj.modifiers.new("UGX Armature", "ARMATURE")
         modifier.object = arm_obj
 
@@ -351,8 +357,9 @@ def import_ugx(path: str, expected_cache_version: Optional[int] = None) -> bpy.t
     # per-accessory metadata because those values are genuinely mesh-specific,
     # but a newly authored mesh only needs to bind to this armature to join a
     # fresh HW2 export.
+    source_digest = sha256_bytes(model.original_bytes)
     if arm_obj is not None:
-        apply_common_import_metadata(arm_obj, model, import_id, max(1, len(object_groups)))
+        apply_common_import_metadata(arm_obj, model, import_id, max(1, len(object_groups)), source_digest)
         arm_obj["hwek_ugx_metadata_owner"] = "ARMATURE"
     objects = [
         create_imported_mesh_object(
@@ -379,6 +386,7 @@ def import_ugx(path: str, expected_cache_version: Optional[int] = None) -> bpy.t
             has_tangents,
             has_uv1,
             has_uv2,
+            source_digest,
         )
         for lod_index, lod_key, mesh_index, section_indices in object_groups
     ]

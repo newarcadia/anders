@@ -72,10 +72,11 @@ def decode_dec3n(data: bytes, offset: int) -> Tuple[float, float, float]:
 
 
 def normalized_tuple(value: Tuple[float, float, float], fallback: Tuple[float, float, float]) -> Tuple[float, float, float]:
-    length = math.sqrt(sum(float(component) * float(component) for component in value))
+    x, y, z = map(float, value)
+    length = math.sqrt(sum((x * x, y * y, z * z)))
     if not math.isfinite(length) or length <= 0.0000001:
         return fallback
-    return tuple(float(component) / length for component in value)
+    return x / length, y / length, z / length
 
 
 def f32_value(value: float) -> float:
@@ -92,12 +93,13 @@ def decode_hw2_packed_basis_value(
         return fallback
     value = float(packed) if preserve_sign else abs(float(packed))
 
-    def component(scale: float) -> float:
-        scaled = value * scale
-        return (scaled - math.floor(scaled)) * 2.0 - 1.0
-
+    x = value
+    y = value * 256.0
+    z = value * 65536.0
     return normalized_tuple(
-        (component(1.0), component(256.0), component(65536.0)),
+        ((x - math.floor(x)) * 2.0 - 1.0,
+         (y - math.floor(y)) * 2.0 - 1.0,
+         (z - math.floor(z)) * 2.0 - 1.0),
         fallback,
     )
 
@@ -118,19 +120,21 @@ def encode_hw2_packed_magnitude(value: Tuple[float, float, float]) -> float:
     vector = normalized_tuple(value, (0.0, 1.0, 0.0))
     quantized = [max(0, min(255, round((component + 1.0) * 127.5))) for component in vector]
     packed_bits = (quantized[0] << 16) | (quantized[1] << 8) | quantized[2]
-    return f32_value(packed_bits / 16777216.0)
+    # Every unsigned 24-bit integer divided by 2**24 is exactly representable
+    # as float32. Avoid packing and unpacking a value that cannot be rounded.
+    return packed_bits / 16777216.0
 
 
 def hw2_basis_angular_error(left: Tuple[float, float, float], right: Tuple[float, float, float]) -> float:
     a = normalized_tuple(left, (1.0, 0.0, 0.0))
     b = normalized_tuple(right, (1.0, 0.0, 0.0))
-    return 1.0 - max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
+    return 1.0 - max(-1.0, min(1.0, sum((a[0] * b[0], a[1] * b[1], a[2] * b[2]))))
 
 
 def encode_hw2_packed_tangent_value(value: Tuple[float, float, float]) -> float:
     target = normalized_tuple(value, (1.0, 0.0, 0.0))
     positive = encode_hw2_packed_magnitude(target)
-    negative = f32_value(-encode_hw2_packed_magnitude(tuple(-component for component in target)))
+    negative = -encode_hw2_packed_magnitude((-target[0], -target[1], -target[2]))
     positive_error = hw2_basis_angular_error(
         decode_hw2_packed_basis_value(positive, True, (1.0, 0.0, 0.0)), target
     )
@@ -143,8 +147,8 @@ def encode_hw2_packed_tangent_value(value: Tuple[float, float, float]) -> float:
 def encode_hw2_packed_normal_value(value: Tuple[float, float, float], bitangent_sign: float) -> float:
     magnitude = encode_hw2_packed_magnitude(normalized_tuple(value, (0.0, 1.0, 0.0)))
     if magnitude == 0.0:
-        magnitude = f32_value(1.0 / 16777216.0)
-    return magnitude if float(bitangent_sign) < 0.0 else f32_value(-magnitude)
+        magnitude = 1.0 / 16777216.0
+    return magnitude if float(bitangent_sign) < 0.0 else -magnitude
 
 
 def write_hw2_packed_tangent(data: bytearray, offset: int, value: Tuple[float, float, float]):
@@ -211,31 +215,34 @@ def source_tangent_bits(source_vertex: Vertex, tangent_layout: Optional[VertexLa
     return 1
 
 
+_VERTEX_TYPE_SIZES = {
+    0: 0,
+    1: 4,
+    2: 8,
+    3: 12,
+    4: 16,
+    5: 4,
+    6: 4,
+    7: 4,
+    8: 8,
+    9: 4,
+    10: 4,
+    11: 8,
+    12: 4,
+    13: 8,
+    14: 4,
+    15: 4,
+    16: 4,
+    17: 8,
+    18: 2,
+    19: 4,
+    20: 4,
+    V6_PACKED_BASIS_TYPE: 4,
+}
+
+
 def vertex_type_size(type_id: int) -> int:
-    return {
-        0: 0,
-        1: 4,
-        2: 8,
-        3: 12,
-        4: 16,
-        5: 4,
-        6: 4,
-        7: 4,
-        8: 8,
-        9: 4,
-        10: 4,
-        11: 8,
-        12: 4,
-        13: 8,
-        14: 4,
-        15: 4,
-        16: 4,
-        17: 8,
-        18: 2,
-        19: 4,
-        20: 4,
-        V6_PACKED_BASIS_TYPE: 4,
-    }.get(type_id, 0)
+    return _VERTEX_TYPE_SIZES.get(type_id, 0)
 
 
 def section_element_type(types: List[int], semantic: str) -> int:
@@ -301,12 +308,10 @@ def decode_vec3(data: bytes, offset: int, type_id: int, fallback: Tuple[float, f
     size = vertex_type_size(type_id)
     if offset + size > len(data):
         return fallback
-    if type_id == 3:
-        return f32le(data, offset), f32le(data, offset + 4), f32le(data, offset + 8)
-    if type_id == 4:
-        return f32le(data, offset), f32le(data, offset + 4), f32le(data, offset + 8)
+    if type_id in (3, 4):
+        return struct.unpack_from("<3f", data, offset)
     if type_id == 17:
-        return half_to_float(u16le(data, offset)), half_to_float(u16le(data, offset + 2)), half_to_float(u16le(data, offset + 4))
+        return struct.unpack_from("<3e", data, offset)
     if type_id == 11:
         values = [max(-1.0, struct.unpack_from("<h", data, offset + i * 2)[0] / 32767.0) for i in range(3)]
         return values[0], values[1], values[2]
@@ -329,9 +334,9 @@ def decode_vec2(data: bytes, offset: int, type_id: int, fallback: Tuple[float, f
     if offset + size > len(data):
         return fallback
     if type_id == 2:
-        return f32le(data, offset), f32le(data, offset + 4)
+        return struct.unpack_from("<2f", data, offset)
     if type_id == 16:
-        return half_to_float(u16le(data, offset)), half_to_float(u16le(data, offset + 2))
+        return struct.unpack_from("<2e", data, offset)
     if type_id == 10:
         return max(-1.0, struct.unpack_from("<h", data, offset)[0] / 32767.0), max(-1.0, struct.unpack_from("<h", data, offset + 2)[0] / 32767.0)
     if type_id == 12:

@@ -4,7 +4,7 @@ from typing import List, Optional, Tuple
 import bpy
 import os
 from ..errors import UgxError
-from ..formats.files import write_ugx_export_files
+from ..formats.files import ExportSpool, LastPayloadCache, write_ugx_export_files
 from ..materials.bindings import ugx_material_node_bindings
 from ..materials.context import find_ugx_material, ugx_material_cache_version
 from ..ugx.read import parse_ugx
@@ -106,9 +106,13 @@ def texture_export_relative_path(image: bpy.types.Image) -> str:
 
 
 def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str, *, xbox360=None) -> List[Tuple[str, bytes]]:
+    return _prepare_textures(obj, directory, xbox360)
+
+
+def _prepare_textures(obj, directory, xbox360, spool=None):
     textures = {}
-    source_cache = {}
-    encoded_cache = {}
+    source_cache = LastPayloadCache()
+    encoded_cache = LastPayloadCache()
     recoveries = packed_ugx_texture_recoveries(obj)
     for image in ugx_loaded_texture_images(obj):
         if image.get("hwek_ugx_missing_texture"):
@@ -118,6 +122,8 @@ def prepare_loaded_ugx_texture_exports(obj: bpy.types.Object, directory: str, *,
         key = os.path.normcase(os.path.abspath(output_path)).casefold()
         encoded = dds_image_bytes(image, xbox360=xbox360, allow_packed_preview=image in recoveries,
                                   source_cache=source_cache, encoded_cache=encoded_cache)
+        if spool is not None:
+            encoded = spool.keep(encoded)
         previous = textures.get(key)
         if previous is not None:
             if previous[1] != encoded:
@@ -136,21 +142,23 @@ def write_ugx_with_textures(obj, path, payload, cache_version, export_loaded_tex
     if xbox360:
         from ..ugx.xbox import convert_ugx
         payload = native or convert_ugx(bytes(payload), to_xbox=True)
-    textures = []
-    if export_loaded_textures:
-        root = ugx_texture_export_root(path, cache_version)
-        textures = prepare_loaded_ugx_texture_exports(obj, root, xbox360=xbox360)
-    visual = []
-    if export_visual:
-        visual = prepare_visual_export(obj, os.path.splitext(path)[0] + '.vis', model_path=path,
-                                       binary=cache_version == 6, xbox360=xbox360)
-    write_ugx_export_files([(path, bytes(payload))] + textures + visual)
+    with ExportSpool() as spool:
+        textures = []
+        if export_loaded_textures:
+            root = ugx_texture_export_root(path, cache_version)
+            textures = _prepare_textures(obj, root, xbox360, spool)
+        visual = []
+        if export_visual:
+            visual = prepare_visual_export(obj, os.path.splitext(path)[0] + '.vis', model_path=path,
+                                           binary=cache_version == 6, xbox360=xbox360, spool=spool)
+        write_ugx_export_files([(path, payload)] + textures + visual)
     return [texture_path for texture_path, _ in textures]
 
 
 def export_loaded_ugx_textures(obj: bpy.types.Object, directory: str) -> List[str]:
-    outputs = prepare_loaded_ugx_texture_exports(obj, directory)
-    write_ugx_export_files(outputs)
+    with ExportSpool() as spool:
+        outputs = _prepare_textures(obj, directory, None, spool)
+        write_ugx_export_files(outputs)
     return [path for path, _ in outputs]
 
 

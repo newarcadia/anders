@@ -8,7 +8,10 @@ import bpy
 from bpy.app.handlers import persistent
 from ..errors import UgxError
 from .auxiliary import AUXILIARY_SOURCE, capture_uax_auxiliary_source
-from .actions import uax_action_signature, uax_armature_signature, uax_fcurve_signature, uax_iter_action_fcurves, uax_track_action_signatures
+from .actions import (
+    uax_action_signature, uax_armature_signature, uax_basis_signatures,
+    uax_fcurve_signature, uax_iter_action_fcurves, uax_track_action_signatures,
+)
 from .scene import assign_uax_action, bake_uax_matrix_basis_steps, set_uax_action_metadata, uax_frame, uax_target_armature
 from .uax import parse_uax_data
 from .placement import PLACEMENT_PROPERTY, native_uax_group_placement
@@ -75,7 +78,7 @@ def prepare_action(action):
     action.use_frame_range = bool(deferred)
     action.frame_start = 1
     action.frame_end = max(1, uax_frame(animation.duration, fps))
-    action['hwek_uax_signature_version'] = 2
+    action['hwek_uax_signature_version'] = 3
     signatures = []
     deadline = time.perf_counter() + 0.008
     for curve in uax_iter_action_fcurves(action):
@@ -86,6 +89,9 @@ def prepare_action(action):
     action['hwek_uax_import_action_signature'] = uax_action_signature(action, signatures)
     action['hwek_uax_import_armature_signature'] = original_rig if original_rig is not None else uax_armature_signature(owner)
     action['hwek_uax_import_track_signatures'] = json.dumps(uax_track_action_signatures(action, owner, signatures))
+    basis = uax_basis_signatures(action, owner, signatures)
+    if basis:
+        action['hwek_uax_import_basis_signatures'] = json.dumps(basis)
     for name, value in previous.items():
         if value is not None and (name not in deferred or value != deferred[name]):
             action[name] = value

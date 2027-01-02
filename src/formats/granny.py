@@ -860,7 +860,6 @@ def uax_decode_d3_curve(curve: Optional[GrannyCurveInfo]) -> List[Tuple[float, T
         return [(0.0, (controls[0], controls[1], controls[2]))]
     if "DaK32fC32f" in name:
         knots = uax_numeric_list(uax_curve_field(curve, "Knots"))
-        controls = uax_numeric_list(uax_curve_field(curve, "Controls"))
         dimension = len(controls) // len(knots) if knots else 0
         if dimension < 3:
             return []
@@ -984,7 +983,6 @@ def uax_decode_d4_curve(curve: Optional[GrannyCurveInfo]) -> List[Tuple[float, T
         return [(0.0, uax_blender_quaternion_xyzw((controls[0], controls[1], controls[2], controls[3])))]
     if "DaK32fC32f" in name:
         knots = uax_numeric_list(uax_curve_field(curve, "Knots"))
-        controls = uax_numeric_list(uax_curve_field(curve, "Controls"))
         dimension = len(controls) // len(knots) if knots else 0
         if dimension < 4:
             return []
@@ -1041,7 +1039,6 @@ def uax_decode_scale_shear_curve(curve: Optional[GrannyCurveInfo]) -> List[Tuple
         return [(0.0, uax_scale_shear_matrix(controls))]
     if "DaK32fC32f" in name:
         knots = uax_numeric_list(uax_curve_field(curve, "Knots"))
-        controls = uax_numeric_list(uax_curve_field(curve, "Controls"))
         dimension = len(controls) // len(knots) if knots else 0
         if dimension <= 0:
             return []
@@ -1114,8 +1111,8 @@ def decode_granny_transform_track(data: bytes, offset: int, track_index: int) ->
     )
     track.rotation_keys = uax_decode_d4_curve(orientation)
     track.position_keys = uax_decode_d3_curve(position)
-    track.scale_keys = uax_decode_scale_curve(scale_shear)
     track.scale_shear_keys = uax_decode_scale_shear_curve(scale_shear)
+    track.scale_keys = [(time, uax_scale_shear_diag(matrix)) for time, matrix in track.scale_shear_keys]
     return track
 
 

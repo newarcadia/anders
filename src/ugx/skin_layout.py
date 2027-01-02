@@ -10,7 +10,21 @@ from .skeleton_order import bone_headers
 from .skin import encode_skin, vertex_group_from_section_bone
 from .vertices import layout_for, expand_hw2_vertex_base, encode_vertex_color
 
-__all__ = ('rewrite_rigid_section_skin',)
+__all__ = ('extend_accessory_bone_range', 'rewrite_rigid_section_skin')
+
+
+def extend_accessory_bone_range(cached, offset, cache_version, used):
+    """Keep the other sections' bindings when an edit adds bones."""
+    first, count = struct.unpack_from('<ii', cached, offset)
+    if cache_version == 6 and count == 0:
+        # A v6 accessory can share the model skeleton. Giving it a private
+        # range from just the edited sections would exclude its other bones.
+        return
+    low, high = min(used), max(used)
+    if count:
+        low = min(first, low)
+        high = max(first + count - 1, high)
+    struct.pack_into('<ii', cached, offset, low, high - low + 1)
 
 
 def rewrite_rigid_section_skin(data, model, section_weights, *, force_skinned=(), color_sections=(), required_bones=None, required_influences=None):
@@ -141,10 +155,6 @@ def rewrite_rigid_section_skin(data, model, section_weights, *, force_skinned=()
     for accessory, used in accessory_bones.items():
         if not 0 <= accessory < count:
             raise UgxError(f'Skin edit references missing accessory {accessory}.')
-        offset = accessories+accessory*24
-        first, length = struct.unpack_from('<ii', cached, offset)
-        if length:
-            used.update((first, first+length-1))
-        struct.pack_into('<ii', cached, offset, min(used), max(used)-min(used)+1)
+        extend_accessory_bone_range(cached, accessories + accessory * 24, model.cache_version, used)
     result = replace_ecf_chunk(bytearray(data), 0x700, bytes(cached))
     return replace_ecf_chunk(result, 0x702, bytes(vertices))

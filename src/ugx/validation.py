@@ -235,7 +235,7 @@ def validate_game_ready_ugx_model(model: UgxModel, source_model: Optional[UgxMod
                 raise UgxError(f"{label} {key} is not finite.")
         skinned = layout_for(section.layout, "I") is not None and layout_for(section.layout, "W") is not None
         for vertex_index, vertex in enumerate(section.vertices):
-            if not all(math.isfinite(value) for value in (*vertex.pos, *vertex.uv0, *vertex.uv1, *vertex.uv2)):
+            if not all(map(math.isfinite, (*vertex.pos, *vertex.uv0, *vertex.uv1, *vertex.uv2))):
                 raise UgxError(f"{label} vertex {vertex_index} has non-finite position or UV data.")
             if not skinned:
                 continue

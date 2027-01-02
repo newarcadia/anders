@@ -21,12 +21,10 @@ from .data import (
     v4_instance_settings,
 )
 from .mesh import (
-    mesh_calculated_basis_by_loop_world,
-    mesh_colors_by_loop,
-    mesh_uv_data,
-    mesh_uv_value,
+    MeshCornerReader,
+    MeshPositionReader,
     object_normal_game_vector,
-    object_vertex_game_position,
+    rendered_vertex_indices,
 )
 from .naming import current_ugx_mesh_name
 from .vertices import encode_vertex_color
@@ -34,7 +32,7 @@ from .scene import ugx_armature_for, ugx_authoring_mesh_objects
 from .scene_validation import synchronize_ugx_export_meshes, validate_ugx_export_meshes
 from .skin import mesh_has_v4_skin, new_v4_uniform_rigid_bone, new_v4_vertex_skin, new_v6_rigid_fallback_bone
 from .transforms import ugx_export_axis_correction_rows
-from .vertex_authoring import encoded_new_v4_skinned_vertex, encoded_new_v4_vertex, tangent_for_game_normal
+from .vertex_authoring import PositionBounds, encoded_new_v4_skinned_vertex, encoded_new_v4_vertex, tangent_for_game_normal
 
 __all__ = ('unique_v4_accessory_names', 'new_v4_bone_bounds', 'build_new_v4_authoring_chunks', 'build_new_v4_cached_data')
 
@@ -90,9 +88,9 @@ def new_v4_bone_bounds(
     for obj in objects:
         mesh = obj.data
         mesh.calc_loop_triangles()
-        rendered_vertices = sorted({int(vertex_index) for tri in mesh.loop_triangles for vertex_index in tri.vertices})
-        for vertex_index in rendered_vertices:
-            position = object_vertex_game_position(obj, vertex_index)
+        positions = MeshPositionReader(obj)
+        for vertex_index in rendered_vertex_indices(mesh):
+            position = positions.position(vertex_index)
             if not section_skinned:
                 expand(object_rigid_bones.get(obj) if object_rigid_bones.get(obj) is not None else 0, position)
                 continue
@@ -146,7 +144,7 @@ def build_new_v4_authoring_chunks(
     for obj in objects:
         mesh = obj.data
         mesh.calc_loop_triangles()
-        rendered_vertices = [int(vertex_index) for tri in mesh.loop_triangles for vertex_index in tri.vertices]
+        rendered_vertices = (vertex_index for tri in mesh.loop_triangles for vertex_index in tri.vertices)
         rigid_bone = new_v4_uniform_rigid_bone(obj, rendered_vertices, bone_name_to_index) if has_skin[obj] else None
         if rigid_bone is None and not has_skin[obj] and authored_as_boned:
             rigid_bone = rigid_fallbacks[obj]
@@ -179,7 +177,7 @@ def build_new_v4_authoring_chunks(
 
     mesh_names = unique_v4_accessory_names(objects)
     sections: List[Dict[str, Any]] = []
-    all_positions: List[Tuple[float, float, float]] = []
+    bounds = PositionBounds()
 
     for mesh_index, obj in enumerate(objects):
         mesh = obj.data
@@ -187,20 +185,15 @@ def build_new_v4_authoring_chunks(
         if not mesh.loop_triangles:
             continue
         uv_layer = mesh.uv_layers.get("UV0") or mesh.uv_layers.active
-        uv_data, uv_property = mesh_uv_data(mesh, uv_layer)
-        uvs_by_loop = {
-            int(loop.index): mesh_uv_value(uv_data, uv_property, loop.index)
-            for loop in mesh.loops
-        } if uv_layer else {}
+        uv_name = uv_layer.name if uv_layer else ""
         tangent_uv = mesh.uv_layers.get('_HW1_Source_Tangent_UV') or next((layer for layer in mesh.uv_layers if layer.active_render), uv_layer)
-        basis_by_loop = mesh_calculated_basis_by_loop_world(obj, tangent_uv.name) if tangent_uv else {}
-        colors = mesh_colors_by_loop(mesh)
-        color_type = (4 if any(component < 0 or component > 1 for value in colors.values() for component in value) else 5) if colors else 0
+        corners = MeshCornerReader(obj, tangent_uv.name if tangent_uv else "")
+        positions = MeshPositionReader(obj)
+        color_type = 0
+        if corners.colors is not None:
+            colors = (corners.color(loop.index, loop.vertex_index) for loop in mesh.loops)
+            color_type = 4 if any(component < 0 or component > 1 for value in colors for component in value) else 5
         extra_layers = [index for index in (1, 2) if mesh.uv_layers.get(f"UV{index}") is not None]
-        extra_uvs = {}
-        for index in extra_layers:
-            data, prop = mesh_uv_data(mesh, mesh.uv_layers[f"UV{index}"])
-            extra_uvs[index] = [mesh_uv_value(data, prop, loop.index) for loop in mesh.loops]
         used_slots = {int(poly.material_index) for poly in mesh.polygons}
         for index in used_slots:
             mat = obj.material_slots[index].material if index < len(obj.material_slots) else None
@@ -222,7 +215,7 @@ def build_new_v4_authoring_chunks(
             if (
                 section is None
                 or section["vertex_count"] + 3 > V4_MAX_SECTION_VERTICES
-                or len(section["indices"]) // 3 + 1 > UGX_MAX_SECTION_TRIANGLES
+                or section["vertex_count"] // 3 + 1 > UGX_MAX_SECTION_TRIANGLES
             ):
                 section = {
                     "material_index": material_index,
@@ -231,22 +224,23 @@ def build_new_v4_authoring_chunks(
                     "accessory_index": mesh_index,
                     "authoring_mesh_index": mesh_index,
                     "vertices": bytearray(),
-                    "indices": [],
                     "vertex_count": 0,
                     "max_influences": 1,
                     "used_bones": set(),
                 }
                 sections.append(section)
                 local_sections[material_index] = section
-            polygon_normal = tuple(float(component) for component in mesh.polygons[tri.polygon_index].normal)
-            fallback_normal = object_normal_game_vector(obj, polygon_normal)
+            fallback_normal = None
             blender_corners = list(zip(tri.loops, tri.vertices))
             for loop_index, vertex_index in reverse_triangle_winding(blender_corners):
-                position = object_vertex_game_position(obj, vertex_index)
-                all_positions.append(position)
-                uv = blender_to_game_uv(uvs_by_loop[loop_index]) if uv_layer else (0.0, 0.0)
-                basis = basis_by_loop.get(loop_index)
+                position = positions.position(vertex_index)
+                bounds.include(position)
+                uv = blender_to_game_uv(corners.uv(uv_name, loop_index)) if uv_name else (0.0, 0.0)
+                basis = corners.basis(loop_index)
                 if basis is None:
+                    if fallback_normal is None:
+                        polygon_normal = tuple(float(component) for component in mesh.polygons[tri.polygon_index].normal)
+                        fallback_normal = object_normal_game_vector(obj, polygon_normal)
                     game_normal = fallback_normal
                     game_tangent = tangent_for_game_normal(game_normal)
                     bitangent_sign = 1.0
@@ -276,13 +270,13 @@ def build_new_v4_authoring_chunks(
                         position, game_normal, uv, game_tangent, bitangent_sign
                     ))
                 for index in extra_layers:
-                    section["vertices"].extend(struct.pack('<2e', *blender_to_game_uv(extra_uvs[index][loop_index])))
+                    extra_uv = corners.uv(f"UV{index}", loop_index)
+                    section["vertices"].extend(struct.pack('<2e', *blender_to_game_uv(extra_uv)))
                 if color_type:
-                    section["vertices"].extend(encode_vertex_color(colors[loop_index], color_type))
-                section["indices"].append(section["vertex_count"])
+                    section["vertices"].extend(encode_vertex_color(corners.color(loop_index, vertex_index), color_type))
                 section["vertex_count"] += 1
 
-    if not all_positions:
+    if not sections:
         raise UgxError("New HWDE v4 UGX export produced no vertices.")
     if not materials:
         materials.append(None)
@@ -291,7 +285,7 @@ def build_new_v4_authoring_chunks(
     section_infos: List[Dict[str, Any]] = []
     for section in sections:
         vertex_offset = len(vertex_payload)
-        vertex_payload.extend(section["vertices"])
+        vertex_payload.extend(section.pop("vertices"))
         section_infos.append({
             "material_index": section["material_index"],
             "extra_uvs": section["extra_uvs"],
@@ -299,21 +293,21 @@ def build_new_v4_authoring_chunks(
             "accessory_index": section["accessory_index"],
             "authoring_mesh_index": section["authoring_mesh_index"],
             "vertex_offset": vertex_offset,
-            "vertex_size": len(section["vertices"]),
+            "vertex_size": len(vertex_payload) - vertex_offset,
             "vertex_count": section["vertex_count"],
-            "tri_count": len(section["indices"]) // 3,
+            "tri_count": section["vertex_count"] // 3,
             "max_bones": max(1, min(4, int(section["max_influences"]))),
             "used_bones": sorted(section["used_bones"]),
         })
 
     max_instances, instance_index_multiplier = v4_instance_settings(section_infos)
     index_payload = bytearray()
-    for section, info in zip(sections, section_infos):
+    for info in section_infos:
         info["index_start"] = len(index_payload) // 2
+        count = info["vertex_count"]
         for instance_index in range(max_instances):
-            instance_offset = instance_index_multiplier * instance_index
-            for index in section["indices"]:
-                index_payload.extend(struct.pack("<H", index + instance_offset))
+            start = instance_index_multiplier * instance_index
+            index_payload.extend(struct.pack(f"<{count}H", *range(start, start + count)))
 
     mesh_section_indices = [
         [index for index, info in enumerate(section_infos) if info["authoring_mesh_index"] == mesh_index]
@@ -333,7 +327,7 @@ def build_new_v4_authoring_chunks(
     )
     cached_payload = build_new_v4_cached_data(
         section_infos,
-        all_positions,
+        bounds.extrema(),
         bones,
         section_skinned,
         rigid_bone_index=rigid_bone_index,

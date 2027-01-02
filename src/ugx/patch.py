@@ -26,7 +26,7 @@ from ..formats.granny import safe_grx_name
 from ..formats.matrix import mat4_inverse, mat4_mul
 from ..materials.context import ugx_material_index_for_slot
 from ..materials.data import parse_bool_value
-from .coordinates import blender_to_game_vec3, reverse_triangle_winding
+from .coordinates import blender_to_game_uv_for_version, blender_to_game_vec3, reverse_triangle_winding
 from .data import (
     CachedBounds,
     Section,
@@ -40,22 +40,20 @@ from .data import (
 )
 from .granny import build_granny_info_chunk
 from .mesh import (
+    MeshCornerReader,
+    MeshPositionReader,
     export_vector_for_edited_position,
     mesh_bitangent_signs_by_vertex,
     mesh_colors_by_vertex,
-    mesh_colors_by_loop,
-    mesh_calculated_basis_by_loop_world,
     mesh_calculated_normals_by_vertex_world,
     mesh_calculated_tangents_by_vertex_world,
     mesh_connected_vertices,
-    mesh_has_split_uv,
     mesh_int_attribute,
     mesh_normals_by_vertex_world,
     mesh_position_changed_vertices,
     mesh_skin_map,
     vertex_group_bone_indices,
     mesh_tangents_by_vertex_world,
-    mesh_uv_by_loop,
     mesh_uv_by_vertex,
     mesh_uv_data,
     object_vertex_game_position,
@@ -273,6 +271,7 @@ def patch_mesh_vertices(data: bytearray, model: UgxModel, obj: bpy.types.Object)
     calculated_normals = mesh_calculated_normals_by_vertex_world(obj)
     calculated_tangents = mesh_calculated_tangents_by_vertex_world(obj)
     shading_refresh_vertices = mesh_connected_vertices(mesh, mesh_position_changed_vertices(model, obj))
+    positions = MeshPositionReader(obj)
     vertex_base = 0
     for section in model.sections:
         pos_layout = layout_for(section.layout, "P")
@@ -290,7 +289,7 @@ def patch_mesh_vertices(data: bytearray, model: UgxModel, obj: bpy.types.Object)
                 encoded_color = encode_vertex_color(color, color_layout.type_id)
                 data[offset:offset + len(encoded_color)] = encoded_color
             if pos_layout is not None:
-                position = object_vertex_game_position(obj, vertex_index)
+                position = positions.position(vertex_index)
                 position_changed = section_position_changed(section, local_index, position)
                 if position_changed:
                     if vertex_file_offset + pos_layout.offset + pos_layout.size > len(data):
@@ -379,6 +378,7 @@ def encode_rebuilt_vertex(
     bitangent_sign_override=None,
     skin_bones=None,
     color_override=None,
+    positions=None,
 ) -> bytes:
     calculated_normals = calculated_normals or {}
     calculated_tangents = calculated_tangents or {}
@@ -408,7 +408,8 @@ def encode_rebuilt_vertex(
     weight_layout = layout_for(section.layout, "W")
 
     if pos_layout is not None:
-        position = object_vertex_game_position(obj, vertex_index)
+        position = (positions.position(vertex_index) if positions is not None
+                    else object_vertex_game_position(obj, vertex_index))
         position_changed = changed(position, source_vertex.pos)
         if position_changed and not write_vec3(encoded, pos_layout.offset, pos_layout.type_id, position):
             raise UgxError(f"Position element type {pos_layout.type_id} is not writable yet.")
@@ -501,20 +502,15 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
         raise UgxError("UGX is missing vertex or index buffers.")
     cached_payload = bytearray(cached_record.data)
     rebuilt_sections = []
-    uvs_by_layer = {
-        layer_name: (mesh_uv_by_vertex(mesh, layer_name, model.cache_version) if not mesh_has_split_uv(mesh, layer_name, model.cache_version) else {})
-        for _, layer_name, _ in UV_SEMANTICS
-    }
-    uv_loops_by_layer = {layer_name: mesh_uv_by_loop(mesh, layer_name, model.cache_version) for _, layer_name, _ in UV_SEMANTICS}
-    color_loops = mesh_colors_by_loop(mesh)
-    normals = mesh_normals_by_vertex_world(obj)
-    tangents = mesh_tangents_by_vertex_world(obj)
+    preserve_source_basis = preserve_source_basis and same_topology(model, mesh)
+    normals = mesh_normals_by_vertex_world(obj) if preserve_source_basis else {}
+    tangents = mesh_tangents_by_vertex_world(obj) if preserve_source_basis else {}
     bitangent_signs = mesh_bitangent_signs_by_vertex(mesh)
     calculated_normals = mesh_calculated_normals_by_vertex_world(obj)
     calculated_tangents = mesh_calculated_tangents_by_vertex_world(obj)
-    loop_basis = mesh_calculated_basis_by_loop_world(obj)
-    shading_refresh_vertices = set(range(len(mesh.vertices)))
-    preserve_source_basis = preserve_source_basis and same_topology(model, mesh)
+    corners = MeshCornerReader(obj)
+    positions = MeshPositionReader(obj)
+    shading_refresh_vertices = range(len(mesh.vertices))
     section_ranges = source_vertex_section_ranges(model)
     if preserve_source_basis:
         changed_basis_vertices = mesh_position_changed_vertices(model, obj)
@@ -528,47 +524,59 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
             for loop_index, vertex_index in zip(poly.loop_indices, poly.vertices):
                 source_global = source_template_for_section(section, section_start, section_end, obj, vertex_index, source_attr[vertex_index])
                 source_vertex = section.vertices[source_global - section_start]
-                if any(changed(uv_loops_by_layer[layer_name][loop_index], getattr(source_vertex, attr_name))
+                if any(changed(blender_to_game_uv_for_version(corners.uv(layer_name, loop_index), model.cache_version),
+                               getattr(source_vertex, attr_name))
                        for semantic, layer_name, attr_name in UV_SEMANTICS
-                       if layout_for(section.layout, semantic) is not None and loop_index in uv_loops_by_layer[layer_name]):
+                       if layout_for(section.layout, semantic) is not None and layer_name in corners.uv_layers):
                     # UV edits can split or merge tangent groups within the section.
                     changed_basis_vertices.update(range(section_start, section_end))
                     uv_changed_sections.add(section_index)
                     break
         shading_refresh_vertices = mesh_connected_vertices(mesh, changed_basis_vertices)
 
+    polygon_groups = [{} for _ in model.sections]
+    material_indices = {}
+    for poly in mesh.polygons:
+        section_index = section_attr[poly.index]
+        if not 0 <= section_index < len(polygon_groups):
+            continue
+        slot = int(poly.material_index)
+        if slot not in material_indices:
+            material_indices[slot] = ugx_material_index_for_slot(obj, slot, model)
+        polygon_groups[section_index].setdefault(material_indices[slot], []).append(poly.index)
+
     section_groups = []
     for section_index, section in enumerate(model.sections):
-        polygons = [poly for poly in mesh.polygons if section_attr[poly.index] == section_index]
-        by_material = {}
-        for poly in polygons:
-            material_index = ugx_material_index_for_slot(obj, int(poly.material_index), model)
-            by_material.setdefault(material_index, []).append(poly)
+        by_material = polygon_groups[section_index]
         if model.cache_version != 6 and len(by_material) > 1:
             raise UgxError("HWDE section material edits need a fresh authoring export.")
         if not by_material:
             by_material[section.material_index] = []
         for material_index, material_polygons in sorted(by_material.items()):
-            section_groups.append((section_index, copy.deepcopy(section), material_polygons, material_index))
+            # Only section metadata is rewritten. Source vertices, layout and
+            # indices are read-only templates, even when splitting by material.
+            section_groups.append((section_index, copy.copy(section), material_polygons, material_index))
 
     for section_index, section, polygons, material_index in section_groups:
         section_start, section_end = section_ranges[section_index]
         if material_index < 0 or material_index >= len(model.materials):
             raise UgxError("Section material index points outside the UGX material table.")
 
-        local_for_mesh_vertex: Dict[int, int] = {}
+        uv_layers = [name for semantic, name, _ in UV_SEMANTICS
+                     if layout_for(section.layout, semantic) is not None and name in corners.uv_layers]
+        local_for_mesh_vertex: Dict[tuple, int] = {}
         section_vertex_bytes = bytearray()
-        section_indices: List[int] = []
-        for poly in polygons:
+        section_index_bytes = bytearray()
+        pack_index = struct.Struct(">H" if section.big_endian else "<H").pack
+        for polygon_index in polygons:
+            poly = mesh.polygons[polygon_index]
             if len(poly.vertices) != 3:
                 raise UgxError("UGX topology rebuild currently supports triangles only.")
             blender_corners = list(zip(poly.loop_indices, poly.vertices))
             for loop_index, vertex_index in reverse_triangle_winding(blender_corners):
-                loop_uvs = {
-                    layer_name: uv_loops_by_layer[layer_name].get(loop_index)
-                    for semantic, layer_name, _ in UV_SEMANTICS
-                    if layout_for(section.layout, semantic) is not None
-                }
+                loop_uvs = {name: blender_to_game_uv_for_version(corners.uv(name, loop_index), model.cache_version)
+                            for name in uv_layers}
+                color = corners.color(loop_index, vertex_index)
                 source_global = None
                 keep_source_basis = False
                 if preserve_source_basis and vertex_index not in shading_refresh_vertices:
@@ -580,7 +588,7 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
                         and bitangent_signs.get(vertex_index, source_vertex.bitangent_sign) == source_vertex.bitangent_sign
                     )
                 # Repacking an unchanged native basis can lose precision in packed formats.
-                basis = None if keep_source_basis else loop_basis.get(loop_index)
+                basis = None if keep_source_basis else corners.basis(loop_index)
                 if basis is None and not keep_source_basis:
                     normal = calculated_normals.get(vertex_index, (0.0, 1.0, 0.0))
                     tangent = calculated_tangents.get(vertex_index, tangent_for_game_normal(normal))
@@ -594,7 +602,7 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
                     vertex_index,
                     tuple(loop_uvs.get(layer_name) for _, layer_name, _ in UV_SEMANTICS),
                     basis_key,
-                    color_loops.get(loop_index),
+                    color,
                 )
                 if vertex_key not in local_for_mesh_vertex:
                     if source_global is None:
@@ -610,7 +618,7 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
                         section_start,
                         vertex_index,
                         source_global,
-                        uvs_by_layer,
+                        {},
                         normals,
                         tangents,
                         calculated_normals,
@@ -621,23 +629,22 @@ def rebuild_topology_buffers(data: bytearray, model: UgxModel, obj: bpy.types.Ob
                         basis[1] if basis is not None else None,
                         basis[2] if basis is not None else None,
                         skin_bones,
-                        color_loops.get(loop_index),
+                        color,
+                        positions,
                     ))
-                section_indices.append(local_for_mesh_vertex[vertex_key])
+                section_index_bytes.extend(pack_index(local_for_mesh_vertex[vertex_key]))
 
-        if len(section_indices) % 3:
+        if len(section_index_bytes) % 6:
             raise UgxError("Rebuilt section index count is not divisible by three.")
-        section_index_bytes = bytearray()
-        for index in section_indices:
-            section_index_bytes.extend(struct.pack(">H" if section.big_endian else "<H", index))
         rebuilt_sections.append({
             "section": section,
             "material_index": material_index,
             "vertex_bytes": bytes(section_vertex_bytes),
             "index_bytes": bytes(section_index_bytes),
             "vertex_count": len(local_for_mesh_vertex),
-            "tri_count": len(section_indices) // 3,
+            "tri_count": len(section_index_bytes) // 6,
         })
+        del local_for_mesh_vertex
 
     if rebuild_cached_structure or (model.cache_version == 6 and len(rebuilt_sections) != len(model.sections)):
         model.sections = [item["section"] for item in rebuilt_sections]
@@ -761,7 +768,8 @@ def rebuild_v6_structural_chunks(data: bytearray, model: UgxModel, obj: bpy.type
             for index in section.indices:
                 index_payload.extend(struct.pack("<H", int(index) + instance_offset))
 
-    positions = [object_vertex_game_position(obj, index) for index in range(len(obj.data.vertices))]
+    reader = MeshPositionReader(obj)
+    positions = [reader.position(index) for index in range(len(obj.data.vertices))]
     if not positions:
         raise UgxError("Structural HW2 export has no vertices.")
     mins = tuple(min(value[axis] for value in positions) for axis in range(3))
@@ -985,7 +993,8 @@ def patch_section_materials(data: bytearray, model: UgxModel, obj: bpy.types.Obj
                 face_count += 1
         if not face_count:
             continue
-        materials = {ugx_material_index_for_slot(obj, int(poly.material_index), model) for poly in mesh.polygons[face_cursor:face_cursor + face_count]}
+        slots = {int(poly.material_index) for poly in mesh.polygons[face_cursor:face_cursor + face_count]}
+        materials = {ugx_material_index_for_slot(obj, slot, model) for slot in slots}
         face_cursor += face_count
         if len(materials) > 1:
             raise UgxError("UGX sections store one material; split material edits need a section/index rebuild.")
@@ -1050,10 +1059,11 @@ def patch_section_cached_metadata(data: bytearray, model: UgxModel, obj: bpy.typ
 
 def exported_mesh_positions(obj: bpy.types.Object, topology_unchanged: bool) -> List[Tuple[float, float, float]]:
     mesh = obj.data
+    reader = MeshPositionReader(obj)
     if topology_unchanged or not mesh.polygons:
-        return [object_vertex_game_position(obj, index) for index in range(len(mesh.vertices))]
+        return [reader.position(index) for index in range(len(mesh.vertices))]
     used = sorted({vertex_index for poly in mesh.polygons for vertex_index in poly.vertices})
-    return [object_vertex_game_position(obj, index) for index in used]
+    return [reader.position(index) for index in used]
 
 
 def mesh_cached_bounds(obj: bpy.types.Object, topology_unchanged: bool, positions=None) -> Optional[CachedBounds]:

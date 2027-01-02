@@ -1,4 +1,5 @@
 """Batch native pose samples for rigs with standard parent inheritance."""
+from collections import OrderedDict
 import numpy as np
 
 from ..errors import UgxError
@@ -66,9 +67,15 @@ def matrix_channels(matrices):
 
 
 class NativePoseBatchSampler:
+    # Limit retained sample buffers independently of clip length. A single
+    # large request can still be evaluated without pinning its arrays.
+    CACHE_BYTES = 16 * 1024 * 1024
+    CACHE_ENTRIES = 512
+
     def __init__(self, sample_bones, corrections, axis):
         self.records = {}
-        self.cache = {}
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
         self.max_decompose_error = 0.0
         for binding, bone, correction, track, rest in sample_bones:
             parent = bone.parent
@@ -99,55 +106,89 @@ class NativePoseBatchSampler:
         sampler.excluded = excluded
         return sampler
 
+    def _remember(self, key, values, residual):
+        size = len(key[1]) + values.nbytes + residual.nbytes
+        if size > self.CACHE_BYTES:
+            return
+        while self._cache and (self._cache_bytes + size > self.CACHE_BYTES
+                               or len(self._cache) >= self.CACHE_ENTRIES):
+            _, (_, _, expired) = self._cache.popitem(last=False)
+            self._cache_bytes -= expired
+        self._cache[key] = values, residual, size
+        self._cache_bytes += size
+
     def sample(self, name, times, left_limit=False):
+        return self._sample_basis(name, times, left_limit)[0]
+
+    def native_positions(self, name, times, edited):
+        # The import projects the native basis to editable TRS. Only the
+        # translation delta needs to cross the retained parent's residual.
+        # Solving locally avoids subtracting two rounded world positions.
+        parent, track, rest, left, _, parent_inverse, _ = self.records[name]
+        _, residual = self._sample_basis(parent, times, False)
+        linear = (left @ residual @ parent_inverse)[:, :3, :3]
+        delta = edited - self.sample(name, times)[:, :3]
+        original = (sample_granny_curve_batch(track.position_keys, times)
+                    if track is not None and track.position_keys else rest[:3, 3])
+        return original + np.linalg.solve(linear, delta[:, :, None])[:, :, 0]
+
+    def _sample_basis(self, name, times, left_limit):
         times = np.asarray(times, dtype=float)
-        time_key = times.tobytes(), left_limit
+        clock = times.tobytes()
+        pending = []
+        residual = None
+        # Find the nearest cached ancestor before allocating local matrices.
+        # Iterating back down keeps only one live parent outside the cache.
+        while name is not None:
+            key = name, clock, left_limit
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                values, residual, _ = self._cache[key]
+                break
+            pending.append(key)
+            name = self.records[name][0]
+        for key in reversed(pending):
+            values, residual = self._evaluate(key[0], times, left_limit, residual)
+            self._remember(key, values, residual)
+        return values, residual
 
-        def evaluate(bone_name):
-            cache_key = bone_name, time_key
-            if cache_key in self.cache:
-                return self.cache[cache_key]
-            parent, track, rest, left, right, parent_right_inverse, matched = self.records[bone_name]
-            local = np.broadcast_to(rest, (len(times), 4, 4)).copy()
-            if track is not None:
-                if track.rotation_keys:
-                    rotation = sample_granny_curve_batch(track.rotation_keys, times, left_limit)
-                    if np.any(np.linalg.norm(rotation, axis=1) <= 1e-12):
-                        raise UgxError('Granny rotation curve samples to an invalid quaternion.')
-                    channels = np.zeros((len(times), 10))
-                    channels[:, 3:7] = rotation
-                    channels[:, 7:10] = 1
-                    local = channel_matrices(channels)
-                if track.scale_shear_keys:
-                    scale = sample_granny_curve_batch(track.scale_shear_keys, times, left_limit).reshape(-1, 3, 3)
-                    local[:, :3, :3] = local[:, :3, :3] @ scale
-                local[:, :3, 3] = (sample_granny_curve_batch(track.position_keys, times, left_limit)
-                    if track.position_keys else rest[:3, 3])
-            if parent is not None:
-                _parent_values, residual = evaluate(parent)
-                basis = left @ residual @ parent_right_inverse @ local @ right
-            else:
-                basis = left @ local @ right
-            if matched:
-                values = matrix_channels(basis)
-                projected = channel_matrices(values)
-                self.max_decompose_error = max(self.max_decompose_error, float(np.max(np.abs(basis-projected))))
-            else:
-                values = np.zeros((len(times), 10))
-                values[:, 3] = 1
-                values[:, 7:10] = 1
-                projected = np.broadcast_to(np.eye(4), basis.shape)
-            # Carry only the projection residual down the hierarchy. Forming
-            # and cancelling world matrices amplifies float32 translation noise.
-            if matched:
-                inverse_scale = 1/values[:, 7:10]
-                inverse_linear = projected[:, :3, :3].transpose(0, 2, 1)*inverse_scale[:, :, None]**2
-                residual = np.broadcast_to(np.eye(4), basis.shape).copy()
-                residual[:, :3, :3] = inverse_linear @ basis[:, :3, :3]
-                residual[:, :3, 3] = (inverse_linear @ (basis[:, :3, 3]-values[:, :3])[:, :, None])[:, :, 0]
-            else:
-                residual = basis
-            self.cache[cache_key] = values, residual
-            return values, residual
-
-        return evaluate(name)[0]
+    def _evaluate(self, bone_name, times, left_limit, parent_residual):
+        parent, track, rest, left, right, parent_right_inverse, matched = self.records[bone_name]
+        local = np.broadcast_to(rest, (len(times), 4, 4)).copy()
+        if track is not None:
+            if track.rotation_keys:
+                rotation = sample_granny_curve_batch(track.rotation_keys, times, left_limit)
+                if np.any(np.linalg.norm(rotation, axis=1) <= 1e-12):
+                    raise UgxError('Granny rotation curve samples to an invalid quaternion.')
+                channels = np.zeros((len(times), 10))
+                channels[:, 3:7] = rotation
+                channels[:, 7:10] = 1
+                local = channel_matrices(channels)
+            if track.scale_shear_keys:
+                scale = sample_granny_curve_batch(track.scale_shear_keys, times, left_limit).reshape(-1, 3, 3)
+                local[:, :3, :3] = local[:, :3, :3] @ scale
+            local[:, :3, 3] = (sample_granny_curve_batch(track.position_keys, times, left_limit)
+                if track.position_keys else rest[:3, 3])
+        if parent is not None:
+            basis = left @ parent_residual @ parent_right_inverse @ local @ right
+        else:
+            basis = left @ local @ right
+        if matched:
+            values = matrix_channels(basis)
+            projected = channel_matrices(values)
+            self.max_decompose_error = max(self.max_decompose_error, float(np.max(np.abs(basis-projected))))
+        else:
+            values = np.zeros((len(times), 10))
+            values[:, 3] = 1
+            values[:, 7:10] = 1
+        # Carry only the projection residual down the hierarchy. Forming
+        # and cancelling world matrices amplifies float32 translation noise.
+        if matched:
+            inverse_scale = 1/values[:, 7:10]
+            inverse_linear = projected[:, :3, :3].transpose(0, 2, 1)*inverse_scale[:, :, None]**2
+            residual = np.broadcast_to(np.eye(4), basis.shape).copy()
+            residual[:, :3, :3] = inverse_linear @ basis[:, :3, :3]
+            residual[:, :3, 3] = (inverse_linear @ (basis[:, :3, 3]-values[:, :3])[:, :, None])[:, :, 0]
+        else:
+            residual = basis
+        return values, residual

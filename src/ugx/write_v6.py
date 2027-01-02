@@ -14,20 +14,18 @@ from .bones import new_v6_export_bones
 from .coordinates import blender_to_game_uv_for_version, reverse_triangle_winding
 from .data import CACHED_SIGNATURE_HW2, UGX_NO_RIGID_BONE, V6_MAX_SECTION_VERTICES, v6_instance_settings
 from .mesh import (
-    mesh_calculated_basis_by_loop_world,
+    MeshCornerReader,
+    MeshPositionReader,
     collect_vertex_color_materials,
-    mesh_colors_by_loop,
-    mesh_uv_data,
-    mesh_uv_value,
     object_normal_game_vector,
-    object_vertex_game_position,
+    rendered_vertex_indices,
 )
 from .naming import current_ugx_mesh_name
 from .vertices import encode_vertex_color
 from .scene import ugx_armature_for, ugx_authoring_mesh_objects
 from .scene_validation import synchronize_ugx_export_meshes, validate_ugx_export_meshes
 from .skin import mesh_has_v4_skin, new_v6_rigid_fallback_bone, new_v6_vertex_skin
-from .vertex_authoring import encoded_new_v6_skinned_vertex, encoded_new_v6_vertex, tangent_for_game_normal
+from .vertex_authoring import PositionBounds, encoded_new_v6_skinned_vertex, encoded_new_v6_vertex, tangent_for_game_normal
 
 __all__ = ('new_v6_corner_normal', 'new_v6_accessory_name', 'new_v6_bone_bounds', 'build_new_v6_authoring_chunks', 'build_new_v6_cached_data')
 
@@ -69,9 +67,9 @@ def new_v6_bone_bounds(
     for obj in objects:
         mesh = obj.data
         mesh.calc_loop_triangles()
-        rendered_vertices = sorted({int(vertex_index) for tri in mesh.loop_triangles for vertex_index in tri.vertices})
-        for vertex_index in rendered_vertices:
-            position = object_vertex_game_position(obj, vertex_index)
+        positions = MeshPositionReader(obj)
+        for vertex_index in rendered_vertex_indices(mesh):
+            position = positions.position(vertex_index)
             if not skinned:
                 expand(0, position)
                 continue
@@ -145,7 +143,7 @@ def build_new_v6_authoring_chunks(
     accessory_names: List[str] = []
     accessory_by_name: Dict[str, int] = {}
     sections: List[Dict[str, Any]] = []
-    all_positions: List[Tuple[float, float, float]] = []
+    bounds = PositionBounds()
 
     for obj in objects:
         mesh = obj.data
@@ -161,12 +159,8 @@ def build_new_v6_authoring_chunks(
             accessory_names.append(accessory_name)
         uv_layer = mesh.uv_layers.active
         uv_layer_name = str(uv_layer.name) if uv_layer else ""
-        basis_by_loop = mesh_calculated_basis_by_loop_world(obj, uv_layer_name) if uv_layer_name else {}
-        # calc_tangents() can replace Blender's backing corner-layer storage and
-        # invalidate the RNA layer handle, so reacquire both after it completes.
-        uv_layer = mesh.uv_layers.get(uv_layer_name) if uv_layer_name else None
-        uv_data, uv_property = mesh_uv_data(mesh, uv_layer)
-        colors = mesh_colors_by_loop(mesh)
+        corners = MeshCornerReader(obj, uv_layer_name)
+        positions = MeshPositionReader(obj)
         local_sections: Dict[int, Dict[str, Any]] = {}
         for tri in mesh.loop_triangles:
             local_material_index = max(0, int(mesh.polygons[tri.polygon_index].material_index))
@@ -182,7 +176,6 @@ def build_new_v6_authoring_chunks(
                     "color_prefix": color_prefixes.get(material, False),
                     "accessory_index": accessory_index,
                     "vertices": bytearray(),
-                    "indices": [],
                     "vertex_count": 0,
                     "max_influences": 1,
                     "used_bones": set(),
@@ -194,10 +187,10 @@ def build_new_v6_authoring_chunks(
                 local_sections[material_index] = section
             blender_corners = list(zip(tri.loops, tri.vertices))
             for loop_index, vertex_index in reverse_triangle_winding(blender_corners):
-                position = object_vertex_game_position(obj, vertex_index)
-                all_positions.append(position)
-                uv = blender_to_game_uv_for_version(mesh_uv_value(uv_data, uv_property, loop_index), 6) if uv_layer else (0.0, 0.0)
-                basis = basis_by_loop.get(loop_index)
+                position = positions.position(vertex_index)
+                bounds.include(position)
+                uv = blender_to_game_uv_for_version(corners.uv(uv_layer_name, loop_index), 6) if uv_layer_name else (0.0, 0.0)
+                basis = corners.basis(loop_index)
                 if basis is None:
                     game_normal = new_v6_corner_normal(obj, loop_index, vertex_index, tri.polygon_index)
                     game_tangent = tangent_for_game_normal(game_normal)
@@ -234,14 +227,13 @@ def build_new_v6_authoring_chunks(
                         bitangent_sign,
                     ))
                 if section['colored']:
-                    color = encode_vertex_color(colors.get(loop_index, (1., 1., 1., 1.)), 9)
+                    color = encode_vertex_color(corners.color(loop_index, vertex_index) or (1., 1., 1., 1.), 9)
                     insertion = 20 if section['color_prefix'] or not skinned else len(encoded)
                     encoded[insertion:insertion] = color
                 section['vertices'].extend(encoded)
-                section["indices"].append(section["vertex_count"])
                 section["vertex_count"] += 1
 
-    if not all_positions:
+    if not sections:
         raise UgxError("New HW2 UGX export produced no vertices.")
     if not materials:
         materials.append(None)
@@ -250,15 +242,15 @@ def build_new_v6_authoring_chunks(
     section_infos: List[Dict[str, Any]] = []
     for section in sections:
         vertex_offset = len(vertex_payload)
-        vertex_payload.extend(section["vertices"])
+        vertex_payload.extend(section.pop("vertices"))
         section_infos.append({
             "material_index": section["material_index"],
             "colored": section['colored'],
             "accessory_index": section["accessory_index"],
             "vertex_offset": vertex_offset,
-            "vertex_size": len(section["vertices"]),
+            "vertex_size": len(vertex_payload) - vertex_offset,
             "vertex_count": section["vertex_count"],
-            "tri_count": len(section["indices"]) // 3,
+            "tri_count": section["vertex_count"] // 3,
             # Retail v6 assets advertise one here even when vertices carry
             # multiple normalized weights; Hogan selects skinning separately.
             "max_bones": 1,
@@ -270,12 +262,12 @@ def build_new_v6_authoring_chunks(
 
     max_instances, instance_index_multiplier = v6_instance_settings(section_infos)
     index_payload = bytearray()
-    for section, info in zip(sections, section_infos):
+    for info in section_infos:
         info["index_start"] = len(index_payload) // 2
+        count = info["vertex_count"]
         for instance_index in range(max_instances):
-            instance_offset = instance_index_multiplier * instance_index
-            for index in section["indices"]:
-                index_payload.extend(struct.pack("<H", int(index) + instance_offset))
+            start = instance_index_multiplier * instance_index
+            index_payload.extend(struct.pack(f"<{count}H", *range(start, start + count)))
 
     accessory_sections = [
         [index for index, info in enumerate(section_infos) if info["accessory_index"] == accessory_index]
@@ -284,7 +276,7 @@ def build_new_v6_authoring_chunks(
     bone_bounds = new_v6_bone_bounds(objects, bones, bone_name_to_index, skinned, rigid_fallbacks)
     cached_payload = build_new_v6_cached_data(
         section_infos,
-        all_positions,
+        bounds.extrema(),
         bones,
         skinned,
         accessory_sections=accessory_sections,

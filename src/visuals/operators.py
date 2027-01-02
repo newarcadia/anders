@@ -7,7 +7,7 @@ import bpy
 from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from ..errors import UgxError
-from ..formats.files import write_ugx_export_files
+from ..formats.files import ExportSpool, write_ugx_export_files
 from ..formats.vis import read_visual_document
 from ..ugx.scene_import import import_ugx
 from ..animation.scene import activate_uax_action, assign_uax_action
@@ -69,12 +69,16 @@ class HWEK_OT_export_vis(bpy.types.Operator, ExportHelper):
 
     def execute(self, context):
         try:
-            outputs = prepare_visual_export(context.object, self.filepath, binary=self.hw2_binary or self.filepath.lower().endswith('.xmb'), animations=self.export_animations)
-            write_ugx_export_files(outputs)
-        except (UgxError, OSError, ValueError) as exc:
+            with ExportSpool() as spool:
+                outputs = prepare_visual_export(
+                    context.object, self.filepath, binary=self.hw2_binary or self.filepath.lower().endswith('.xmb'),
+                    animations=self.export_animations, spool=spool)
+                write_ugx_export_files(outputs)
+        except (UgxError, OSError, ValueError, zlib.error) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f'Exported {outputs[0][0]} and {len(outputs) - 1} UAX files.')
+        count = sum(path.casefold().endswith('.uax') for path, _ in outputs[1:])
+        self.report({'INFO'}, f'Exported {outputs[0][0]} and {count} UAX files.')
         return {'FINISHED'}
 
 

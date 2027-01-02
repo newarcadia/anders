@@ -1,6 +1,8 @@
 """Compile independent local channels where the rig basis stays rigid."""
+from functools import lru_cache
 from mathutils import Matrix, Quaternion, Vector
 
+from ..ugx.transforms import granny_transform_from_local_rows
 from .channels import sample_uax_keys
 from .curves import sample_granny_curve_batch
 
@@ -127,11 +129,20 @@ def local_export_channel_sampler(left, right, pose, curves):
     mirror = Matrix.Diagonal((-1, 1, 1, 1))
     if pose.rotation_mode != 'QUATERNION' or max(abs(v) for v in right.translation) > 1e-6:
         return None
+    rigid = True
     for matrix in (left, right):
         linear = matrix.to_3x3().to_4x4()
         if (matrix_error(linear.transposed() @ linear, identity) > 1e-5
                 or abs(linear.determinant()+1) > 1e-5):
-            return None
+            # A uniformly scaled rig is still independent. Keep sheared,
+            # singular or mirrored rigs on the evaluated-pose path.
+            scale = linear.col[0].length
+            if scale <= 1e-8 or linear.determinant() >= 0:
+                return None
+            normalized = (linear.to_3x3() * (1.0/scale)).to_4x4()
+            if matrix_error(normalized.transposed() @ normalized, identity) > 5e-5:
+                return None
+            rigid = False
     defaults = tuple(pose.location) + tuple(pose.rotation_quaternion) + tuple(pose.scale)
     channels = [None]*10
     paths = {pose.path_from_id(field): (offset, size) for field, offset, size in
@@ -147,22 +158,57 @@ def local_export_channel_sampler(left, right, pose, curves):
     left_rotation = (left @ mirror).to_quaternion().normalized()
     right_rotation = (mirror @ right).to_quaternion().normalized()
     linear, translation = left.to_3x3(), left.translation
-    scale_basis = right_rotation.to_matrix()
+    scale_basis = tuple(map(tuple, right_rotation.to_matrix()))
+    animated = [(i, curve) for i, curve in enumerate(channels) if curve is not None]
 
-    def sample(frame):
-        values = [curve.evaluate(frame) if curve is not None else value
-                  for curve, value in zip(channels, defaults)]
-        location = linear @ Vector(values[:3]) + translation
+    @lru_cache(maxsize=32)
+    def scaled_basis(x, y, z):
+        # The same small set of nonuniform scales often recurs across
+        # a bake. Cache only this bone's basis, never complete poses.
+        a, b, c = scale_basis
+        return tuple(sum((a[i]*x*a[j], b[i]*y*b[j], c[i]*z*c[j]))
+                     for i in range(3) for j in range(3))
+
+    def transform_channels(values):
         rotation = Quaternion(values[3:7]).normalized()
+        if not rigid:
+            # Object scale and accumulated bind-pose error can make a basis
+            # non-orthogonal. Keep the full affine product, including shear.
+            basis = Matrix.LocRotScale(Vector(values[:3]), rotation, Vector(values[7:10]))
+            transform = granny_transform_from_local_rows((left @ basis @ right).transposed())
+            return (*transform.position, *transform.orientation,
+                    *(value for row in transform.scale_shear for value in row))
+        location = linear @ Vector(values[:3]) + translation
         reflected = Quaternion((rotation.w, rotation.x, -rotation.y, -rotation.z))
         rotation = left_rotation @ reflected @ right_rotation
         scale = values[7:10]
         if max(scale) == min(scale):
-            shear = tuple(scale[row] if row == column else 0. for row in range(3) for column in range(3))
+            shear = (scale[0], 0., 0., 0., scale[1], 0., 0., 0., scale[2])
         else:
-            # Conjugating the diagonal scale retains its native shear instead
-            # of decomposing a world matrix and introducing roundoff per parent.
-            shear = tuple(sum(scale_basis[k][row]*scale[k]*scale_basis[k][column] for k in range(3))
-                          for row in range(3) for column in range(3))
+            # Preserve the sign of zero, which a numeric cache key loses.
+            project = scaled_basis if all(scale) else scaled_basis.__wrapped__
+            shear = project(*scale)
         return (*location, rotation.x, rotation.y, rotation.z, rotation.w, *shear)
+
+    def sample(frame):
+        values = list(defaults)
+        for i, curve in animated:
+            values[i] = curve.evaluate(frame)
+        return transform_channels(values)
+
+    def transfer_keys(count, coordinates):
+        # The bake verifier already read each key in bulk. Reuse those
+        # exact values, retaining the pose defaults for unkeyed components.
+        rows = [coordinates[i] if i in coordinates else [default]*count
+                for i, default in enumerate(defaults)]
+        return [transform_channels(row) for row in zip(*rows)]
+
+    def position(frame):
+        location = Vector(tuple(curve.evaluate(frame) for curve in channels[:3]))
+        return linear @ location + translation
+
+    sample.position = position
+    sample.channels = animated
+    sample.transfer_keys = transfer_keys
+    sample.rigid = rigid
     return sample
