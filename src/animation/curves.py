@@ -32,7 +32,8 @@ def sample_granny_curve_batch(keys, times, left_limit=False):
     else:
         indices = np.clip(indices, 0, count-1)
         window_knots = knots[indices]
-    values = controls[indices[:, :degree+1]].copy()
+    # Integer-array indexing already returns an independent writable array.
+    values = controls[indices[:, :degree+1]]
     if keys.quaternion:
         boundary = (ahead < degree) | (ahead+degree > local_count)
         for index in range(1, degree+1):

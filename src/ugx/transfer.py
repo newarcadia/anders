@@ -1,6 +1,8 @@
 """Adopt donor meshes and rebase metadata after structural exports."""
 
 from typing import Dict, Iterable, List, Tuple
+from itertools import chain
+import numpy as np
 import bpy
 import copy
 import json
@@ -27,7 +29,7 @@ from .transforms import bone_rest_display_rows, bone_head_export_position, blend
 from .model_space import ugx_model_matrix
 from .mesh import mesh_int_attribute, object_matrix_is_identity
 from .patch import same_topology
-from .snapshots import remember_imported_mesh
+from .snapshots import mesh_buffer, remember_imported_mesh
 from .metadata import (
     build_section_entry,
     cache_ugx_source_snapshot,
@@ -649,20 +651,22 @@ def refresh_exported_mesh_basis(obj: bpy.types.Object, model: UgxModel):
         attr = obj.data.attributes.get(name)
         if attr is None:
             continue
+        if identity:
+            vectors = (game_to_blender_vec3(getattr(vertex, field)) for vertex in vertices)
+            attr.data.foreach_set('vector', np.fromiter(chain.from_iterable(vectors), dtype=np.float32))
+            continue
         for index, vertex in enumerate(vertices):
-            value = Vector(game_to_blender_vec3(getattr(vertex,field)))
-            if not identity:
-                value = transform @ value
-            if not identity and value.length_squared:
+            value = Vector(game_to_blender_vec3(getattr(vertex, field)))
+            value = transform @ value
+            if value.length_squared:
                 value.normalize()
             attr.data[index].vector = value
     signs = obj.data.attributes.get('UGX_BitangentSign')
     if signs is not None:
-        for index, vertex in enumerate(vertices):
-            signs.data[index].value = vertex.bitangent_sign
+        signs.data.foreach_set('value', np.fromiter((v.bitangent_sign for v in vertices), dtype=np.float32))
     normals = obj.data.attributes.get('UGX_Normal')
     if normals is not None:
-        obj.data.normals_split_custom_set_from_vertices([tuple(item.vector) for item in normals.data])
+        obj.data.normals_split_custom_set_from_vertices(mesh_buffer(normals.data, 'vector', 3).tolist())
         obj.data.update()
     remember_imported_mesh(obj)
 

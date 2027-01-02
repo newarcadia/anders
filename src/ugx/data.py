@@ -64,7 +64,7 @@ class VertexLayout:
     size: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Vertex:
     pos: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     normal: Tuple[float, float, float] = (0.0, 1.0, 0.0)

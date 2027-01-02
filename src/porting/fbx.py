@@ -11,7 +11,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from mathutils import Vector
 from ..errors import UgxError
-from ..formats.files import write_ugx_export_files
+from ..formats.files import ExportSpool, write_ugx_export_files
 from ..materials.conversion import convert_mesh_materials
 from ..materials.parameters import retarget_ugx_parameter_drivers
 from ..textures.export import ugx_texture_export_root
@@ -70,7 +70,7 @@ def export_models(context, path, version, resolution=2048, batch=False, visual=T
     context.scene.collection.children.link(collection)
     payloads, staged_outputs, names = [], [], set()
     try:
-        with tempfile.TemporaryDirectory(prefix='anders-model-') as staging:
+        with tempfile.TemporaryDirectory(prefix='anders-model-') as staging, ExportSpool() as spool:
             for number, (name, rig, meshes) in enumerate(models):
                 model_before = [set(store) for store in stores]
                 bpy.ops.object.select_all(action='DESELECT')
@@ -203,13 +203,13 @@ def export_models(context, path, version, resolution=2048, batch=False, visual=T
                     staged_outputs.append((staged_texture, final_texture_root / staged_texture.relative_to(staged_texture_root)))
                 if visual:
                     payloads.extend(prepare_visual_export(target, str(final_model.with_suffix('.vis')),
-                                                         model_path=str(final_model), binary=version == 6))
+                                                         model_path=str(final_model), binary=version == 6, spool=spool))
                 for store, previous in zip(stores, model_before):
                     for item in set(store) - previous:
                         store.remove(item, do_unlink=True)
                 # Finish every conversion before replacing any destination.
             for staged_file, final_file in staged_outputs:
-                payloads.append((str(final_file), staged_file.read_bytes()))
+                payloads.append((str(final_file), staged_file))
             write_ugx_export_files(payloads)
         return [file for file, _ in payloads if file.lower().endswith('.ugx')]
     finally:

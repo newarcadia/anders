@@ -1,12 +1,14 @@
 """Fit editable cubic spans to sampled animation channels."""
 from dataclasses import dataclass
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 import math
 import struct
 
 from ..errors import UgxError
 
-__all__ = ('BezierSpan', 'bezier_value', 'float32_curve_error', 'fit_bezier_steps', 'bezier_granny_controls')
+__all__ = ('BezierSpan', 'bezier_value', 'float32_curve_error', 'fit_bezier_steps',
+           'bezier_granny_controls', 'write_bezier_granny_controls')
 
 
 @dataclass(frozen=True)
@@ -17,10 +19,13 @@ class BezierSpan:
     end_value: tuple = ()
 
 
-def bezier_value(controls, ratio):
+def bezier_value(controls, ratio, *, vectorized=False):
     inverse = 1 - ratio
     weights = (inverse**3, 3*inverse*inverse*ratio, 3*inverse*ratio*ratio, ratio**3)
     a, b, c, d = weights
+    if vectorized:
+        w, x, y, z = controls
+        return tuple((0.+a*w+b*x+c*y+d*z).tolist())
     return tuple(0.+a*w+b*x+c*y+d*z for w, x, y, z in zip(*controls))
 
 
@@ -41,13 +46,26 @@ def float32_curve_error(left, right):
     return maximum
 
 
-def align_quaternions(value, reference, offsets):
+def align_quaternions(value, reference, offsets, end=None, ratio=0.):
+    """Align only quaternion channels, allocating a copy only for a sign flip."""
     if not offsets:
         return tuple(value)
-    result = list(value)
+    result = value
+    inverse = 1-ratio
     for offset in offsets:
-        if sum(a*b for a, b in zip(result[offset:offset+4], reference[offset:offset+4])) < 0:
-            result[offset:offset+4] = [-v for v in result[offset:offset+4]]
+        q = result[offset:offset+4]
+        r = reference[offset:offset+4]
+        if end is not None:
+            tail = end[offset:offset+4]
+            if q == r == tail:
+                continue
+            r = tuple(inverse*x+ratio*y for x, y in zip(r, tail))
+        elif q == r:
+            continue
+        if sum((q[0]*r[0], q[1]*r[1], q[2]*r[2], q[3]*r[3])) < 0:
+            if result is value:
+                result = list(value)
+            result[offset:offset+4] = [-v for v in q]
     return tuple(result)
 
 
@@ -63,22 +81,26 @@ def fit_bezier_steps(times, sample, error=None, quaternion_offsets=(), tolerance
     check_times = sorted(set(check_times))
     if len(times) < 2:
         return
-    samples = {}
+    # The subdivision stack owns its endpoints. Only nearby probes are
+    # reused; a long action must not retain a full pose at every probe.
+    @lru_cache(maxsize=16)
     def sampled(time):
-        if time in samples:
-            return samples[time]
         values = tuple(sample(time))
-        if not all(math.isfinite(v) for v in values):
+        if not all(map(math.isfinite, values)):
             raise UgxError(f'Animation contains a non-finite transform at {time:.9g} seconds.')
-        samples[time] = values
         return values
     left = sampled(times[0])
+    # Large coupled rigs fit hundreds of scalars on the same native clock.
+    # Keep the scalar path for short tracks and the original operation order.
+    bulk = native_clock and len(left) >= 256
+    if bulk:
+        import numpy as np
     previous = left
     for start, end in zip(times, times[1:]):
         after = align_quaternions(sampled(end), left, quaternion_offsets)
         before = sample_left(end) if sample_left is not None else None
         right = align_quaternions(tuple(before), left, quaternion_offsets) if before is not None else after
-        if not all(math.isfinite(v) for v in right):
+        if before is not None and not all(map(math.isfinite, right)):
             raise UgxError(f'Animation contains a non-finite left limit at {end:.9g} seconds.')
         pending = [(start, end, left, right, 0)]
         while pending:
@@ -89,11 +111,12 @@ def fit_bezier_steps(times, sample, error=None, quaternion_offsets=(), tolerance
             p3 = align_quaternions(p3, p0, quaternion_offsets)
             width = b-a
             def at(ratio, time=None):
-                reference = tuple((1-ratio)*x+ratio*y for x, y in zip(p0, p3))
-                return align_quaternions(sampled(a+width*ratio if time is None else time), reference, quaternion_offsets)
+                value = sampled(a+width*ratio if time is None else time)
+                return align_quaternions(value, p0, quaternion_offsets, p3, ratio)
             atomic = native_clock and (
                 struct.unpack('<I', struct.pack('<f', b))[0] -
                 struct.unpack('<I', struct.pack('<f', a))[0] <= 1)
+            vectors = None
             if atomic:
                 p1 = tuple((2*x+y)/3 for x, y in zip(p0, p3))
                 p2 = tuple((x+2*y)/3 for x, y in zip(p0, p3))
@@ -104,15 +127,28 @@ def fit_bezier_steps(times, sample, error=None, quaternion_offsets=(), tolerance
                 for time in interior:
                     ratio = (time-a)/width
                     inverse = 1-ratio
-                    rows.append((3*inverse*inverse*ratio, 3*inverse*ratio*ratio,
-                                 tuple(value-inverse**3*x-ratio**3*y
-                                       for value, x, y in zip(at(ratio, time), p0, p3))))
+                    start_weight, end_weight = inverse**3, ratio**3
+                    values = at(ratio, time)
+                    if bulk and len(interior) == 2:
+                        if vectors is None:
+                            vectors = np.asarray(p0, dtype=np.float64), np.asarray(p3, dtype=np.float64)
+                        residual = np.asarray(values, dtype=np.float64)-start_weight*vectors[0]-end_weight*vectors[1]
+                    else:
+                        residual = tuple(value-start_weight*x-end_weight*y
+                                         for value, x, y in zip(values, p0, p3))
+                    rows.append((3*inverse*inverse*ratio, 3*inverse*ratio*ratio, residual))
                 if len(rows) == 2:
                     a1, b1, v1 = rows[0]
                     a2, b2, v2 = rows[1]
                     determinant = a1*b2-a2*b1
-                    p1 = tuple((x*b2-y*b1)/determinant for x, y in zip(v1, v2))
-                    p2 = tuple((y*a1-x*a2)/determinant for x, y in zip(v1, v2))
+                    if vectors is not None:
+                        first = (v1*b2-v2*b1)/determinant
+                        second = (v2*a1-v1*a2)/determinant
+                        vectors = vectors[0], first, second, vectors[1]
+                        p1, p2 = tuple(first.tolist()), tuple(second.tolist())
+                    else:
+                        p1 = tuple((x*b2-y*b1)/determinant for x, y in zip(v1, v2))
+                        p2 = tuple((y*a1-x*a2)/determinant for x, y in zip(v1, v2))
                 else:
                     # Two-tick intervals have only one interior native sample.
                     # Fit that sample without evaluating invented clock values.
@@ -140,7 +176,8 @@ def fit_bezier_steps(times, sample, error=None, quaternion_offsets=(), tolerance
                         continue
                     ratio = (time-a)/width
                 probes.append((ratio, at(ratio, time) if native_clock else at(ratio)))
-            deviation = max((error(value, bezier_value(controls, ratio)) for ratio, value in probes), default=0.)
+            deviation = max((error(value, bezier_value(vectors or controls, ratio, vectorized=vectors is not None))
+                             for ratio, value in probes), default=0.)
             if deviation <= tolerance:
                 endpoint = align_quaternions(after, p3, quaternion_offsets) if b == end and error(after, p3) > 1e-12 else ()
                 previous = endpoint or p3
@@ -196,7 +233,8 @@ def native_bezier_steps(times, sample, error):
             tuple(post.tolist()) if jumps[index] else ())
 
 
-def fit_native_candidate_steps(times, candidate, sample, error, check_times=(), breaks=(), tolerance=1e-5):
+def fit_native_candidate_steps(times, candidate, sample, error, check_times=(), breaks=(), tolerance=1e-5,
+                               *, native_times=None):
     import numpy as np
 
     spans = list(native_bezier_steps(times, candidate, error))
@@ -233,7 +271,15 @@ def fit_native_candidate_steps(times, candidate, sample, error, check_times=(), 
             first = index
             while index < len(spans) and deviations[index] > tolerance:
                 index += 1
-            for span in fit_bezier_batch_steps(times[first:index+1], sample, error, check_times, breaks, tolerance):
+            # Restore tight native knots only inside this rejected run. Using
+            # the full track here would duplicate the accepted neighbouring spans.
+            knots = None
+            if native_times is not None:
+                low = bisect_right(native_times, times[first])
+                high = bisect_left(native_times, times[index])
+                knots = native_times[low:high]
+            for span in fit_bezier_batch_steps(times[first:index+1], sample, error, check_times, breaks, tolerance,
+                                               native_times=knots):
                 if span is not None:
                     accepted.append(span)
                 yield None
@@ -247,7 +293,50 @@ def fit_native_candidate_steps(times, candidate, sample, error, check_times=(), 
         yield BezierSpan(span.start, span.end, points, post)
 
 
-def fit_bezier_batch_steps(times, sample, error, check_times=(), breaks=(), tolerance=1e-5, max_depth=20):
+class _BatchPrecisionError(UgxError):
+    pass
+
+
+def fit_bezier_batch_steps(times, sample, error, check_times=(), breaks=(), tolerance=1e-5, max_depth=20,
+                           *, native_times=None):
+    # Blender merges closely spaced keys. Try its editable grid first, then
+    # retain the native knots if a narrow transition cannot be fitted there.
+    # No spans are emitted until the entire grid meets the same tolerance.
+    try:
+        yield from _fit_batch(times, sample, error, check_times, breaks, tolerance, max_depth)
+        return
+    except _BatchPrecisionError:
+        if native_times is None:
+            raise
+        restored = sorted(set(times).union(native_times))
+    # A quaternion spline can change hemisphere at a window boundary without
+    # a repeated knot. Check both sides of each restored knot on this one
+    # retry, even when the editable grid already contained all native times.
+    yield from _fit_batch(restored, sample, error, check_times, restored, tolerance, max_depth)
+
+
+def _native_tick_spans(start, end, left, right, post, sample, align):
+    # At the subdivision limit a step can occupy less than one float32
+    # clock tick. Interpolate through every representable interior clock,
+    # not fractions of a tick the native player can never evaluate.
+    import numpy as np
+
+    first, last = np.asarray([start, end], dtype=np.float32).view(np.uint32)
+    if start < 0 or end <= start or not 0 <= int(last) - int(first) <= 2:
+        return None
+    clocks = np.arange(int(first), int(last)+1, dtype=np.uint32).view(np.float32).astype(float)
+    clocks = clocks[(clocks > start) & (clocks < end)]
+    values = sample(clocks) if len(clocks) else ()
+    spans = []
+    for stop, value in [*zip(clocks, values), (end, right)]:
+        value = align(value[None, :], left[None, :])[0]
+        controls = np.stack((left, (2*left+value)/3, (left+2*value)/3, value))
+        spans.append((start, stop, controls, post if stop == end else ()))
+        left, start = value, stop
+    return spans
+
+
+def _fit_batch(times, sample, error, check_times, breaks, tolerance, max_depth):
     import numpy as np
 
     times = np.asarray(sorted(set(times)))
@@ -287,14 +376,19 @@ def fit_bezier_batch_steps(times, sample, error, check_times=(), breaks=(), tole
         left = np.array([row[2] for row in pending])
         right = aligned(np.array([row[3] for row in pending]), left)
         widths = ends-starts
-        owners, ratios = [], []
-        for index, (a, b) in enumerate(zip(starts, ends)):
-            probes = [.1464466094067262, .5, .8535533905932737]
-            probes.extend((check_times[np.searchsorted(check_times, a, side='right'):
-                np.searchsorted(check_times, b)]-a)/(b-a))
-            ratios.extend(probes)
-            owners.extend([index]*len(probes))
-        owners, ratios = np.asarray(owners), np.asarray(ratios)
+        standard = (.1464466094067262, .5, .8535533905932737)
+        first_check = np.searchsorted(check_times, starts, side='right')
+        last_check = np.searchsorted(check_times, ends)
+        if np.any(last_check > first_check):
+            owners, ratios = [], []
+            for index, (lo, hi) in enumerate(zip(first_check, last_check)):
+                ratios.extend(standard)
+                ratios.extend((check_times[lo:hi]-starts[index])/widths[index])
+                owners.extend([index]*(len(standard)+max(0, hi-lo)))
+            owners, ratios = np.asarray(owners), np.asarray(ratios)
+        else:
+            owners = np.repeat(np.arange(len(pending)), len(standard))
+            ratios = np.tile(standard, len(pending))
         probes = starts[owners]+widths[owners]*ratios
         values = sampled(np.concatenate((starts+widths/3, starts+2*widths/3, probes)))
         first = aligned(values[:len(pending)], (2*left+right)/3)
@@ -318,7 +412,12 @@ def fit_bezier_batch_steps(times, sample, error, check_times=(), breaks=(), tole
                 continue
             middle = (a+b)*.5
             if depth >= max_depth or middle in (a, b):
-                raise UgxError(f'Animation curve cannot meet {tolerance:g} transform precision between {a:.9g} and {b:.9g} seconds (error {deviations[index]:g}).')
+                if max_depth >= 20:
+                    ticks = _native_tick_spans(a, b, left_value, right_value, post, sampled, aligned)
+                    if ticks:
+                        accepted.extend(ticks)
+                        continue
+                raise _BatchPrecisionError(f'Animation curve cannot meet {tolerance:g} transform precision between {a:.9g} and {b:.9g} seconds (error {deviations[index]:g}).')
             middle_value = actual[(owners == index) & (ratios == .5)][0]
             next_pending.append((a, middle, left_value, middle_value, (), depth+1))
             next_pending.append((middle, b, middle_value, right_value, post, depth+1))
@@ -335,36 +434,55 @@ def fit_bezier_batch_steps(times, sample, error, check_times=(), breaks=(), tole
 
 
 def bezier_granny_controls(spans):
-    if not spans:
-        return [], []
-    duration = struct.unpack('<f', struct.pack('<f', spans[-1].end))[0]
+    knots, controls = [], []
+    write_bezier_granny_controls(spans, knots, controls.append)
+    return knots, controls
+
+
+def write_bezier_granny_controls(spans, knots, append_control):
+    """Write accepted spans in order, holding back only the terminal span."""
+    previous = None
+
+    def write_span(span, end):
+        nonlocal previous
+        if previous is None:
+            knots.extend([span.start]*3)
+            append_control(span.controls[0])
+        elif previous != span.controls[0]:
+            knots.append(span.start)
+            append_control(span.controls[0])
+        for point in span.controls[1:]:
+            append_control(point)
+        knots.extend([end]*3)
+        previous = span.controls[-1]
+
+    last = None
+    for span in spans:
+        if span is None:
+            continue
+        if last is not None:
+            write_span(last, last.end)
+        last = span
+    if last is None:
+        return
+    duration = struct.unpack('<f', struct.pack('<f', last.end))[0]
     bits = struct.unpack('<I', struct.pack('<f', duration))[0]
     before_end = struct.unpack('<f', struct.pack('<I', bits-1))[0]
-    terminal_value = spans[-1].end_value or spans[-1].controls[-1]
-    closing_start = None
-    if not before_end > spans[-1].start:
-        if len(spans) < 2 or spans[-1].start != before_end:
+    terminal_value = last.end_value or last.controls[-1]
+    if before_end > last.start:
+        write_span(last, before_end)
+    else:
+        if previous is None or last.start != before_end:
             raise UgxError('Animation timing is finer than native float32 precision at the final curve interval.')
         # The final fitted span already occupies the reserved marker interval.
         # Keep its endpoint states without trying to reserve a second interval.
-        closing_start = spans[-1].controls[0]
-        spans = spans[:-1]
+        if previous != last.controls[0]:
+            append_control(last.controls[0])
+            knots.append(before_end)
     # Retain the authored endpoint as a real control before Granny's final
     # timing marker. A loop skips the marker and wraps to its first control.
     # The closing interval occupies one float32 time step, so it does not move
     # the authored curve at any intermediate native sample time.
-    knots = [spans[0].start]*3
-    controls = [spans[0].controls[0]]
-    for index, span in enumerate(spans):
-        if index and controls[-1] != span.controls[0]:
-            controls.append(span.controls[0])
-            knots.append(span.start)
-        endpoint = before_end if index == len(spans)-1 else span.end
-        controls.extend(span.controls[1:])
-        knots.extend([endpoint]*3)
-    if closing_start is not None and controls[-1] != closing_start:
-        controls.append(closing_start)
-        knots.append(before_end)
-    controls.extend((terminal_value, terminal_value, terminal_value))
+    for _ in range(3):
+        append_control(terminal_value)
     knots.append(duration)
-    return knots, controls

@@ -201,15 +201,17 @@ def _export_new_v4_ugx(
         (INDEX_BUFFER_CHUNK, index_buffer),
         (MATERIAL_CHUNK, material_chunk),
     ])
+    del probe, cached, vertex_buffer, index_buffer
     validate_game_ready_ugx_ecf_layout(payload)
-    model = parse_ugx_data(path, payload)
+    model = parse_ugx_data(path, payload, reuse_geometry_from=probe_model)
+    del probe_model
     payload = patch_armature_model_placement(payload, model, armature)
     if payload is not model.original_bytes:
-        model = parse_ugx_data(path, bytes(payload))
+        model = parse_ugx_data(path, bytes(payload), reuse_geometry_from=model)
     patched_metadata = patch_armature_skeleton_metadata(payload, model, armature)
     if patched_metadata is not payload:
         payload = patched_metadata
-        model = parse_ugx_data(path, bytes(payload))
+        model = parse_ugx_data(path, bytes(payload), reuse_geometry_from=model)
         payload, _ = canonicalize_ugx_skeleton(payload, model)
         model = parse_ugx_data(path, bytes(payload))
     validate_game_ready_ugx_model(model)
@@ -234,6 +236,7 @@ def _export_new_v4_ugx(
         raise UgxError("New v4 UGX export did not preserve its armature mesh bindings.")
     if model.granny_info.models[0].name != model_name:
         raise UgxError("New v4 UGX did not preserve its animation model name.")
+    del model, generated_ecf
     return write_ugx_with_textures(obj, path, payload, 4, export_loaded_textures, export_visual, xbox360)
 
 
@@ -274,17 +277,19 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
         (INDEX_BUFFER_CHUNK, index_buffer),
         (MATERIAL_CHUNK, material_chunk),
     ])
+    del probe, cached, vertex_buffer, index_buffer
     validate_game_ready_ugx_ecf_layout(payload)
-    model = parse_ugx_data(path, payload)
+    model = parse_ugx_data(path, payload, reuse_geometry_from=probe_model)
+    del probe_model
     if model.cache_version != 6:
         raise UgxError("New v6 UGX export did not reparse as v6.")
     payload = patch_armature_model_placement(payload, model, armature)
     if payload is not model.original_bytes:
-        model = parse_ugx_data(path, bytes(payload))
+        model = parse_ugx_data(path, bytes(payload), reuse_geometry_from=model)
     patched_metadata = patch_armature_skeleton_metadata(payload, model, armature, granny_metadata['bone_indices'])
     if patched_metadata is not payload:
         payload = patched_metadata
-        model = parse_ugx_data(path, bytes(payload))
+        model = parse_ugx_data(path, bytes(payload), reuse_geometry_from=model)
         payload, _ = canonicalize_ugx_skeleton(payload, model)
         model = parse_ugx_data(path, bytes(payload))
     validate_game_ready_ugx_model(model, allow_missing_skin_bindings=allow_missing_skin_bindings)
@@ -300,6 +305,7 @@ def _export_new_v6_ugx(obj: bpy.types.Object, path: str, export_loaded_textures:
         raise UgxError("New v6 UGX export did not preserve its armature mesh bindings.")
     if model.granny_info.models[0].name != model_name:
         raise UgxError("New v6 UGX did not preserve its animation model name.")
+    del model, generated_ecf
     return write_ugx_with_textures(obj, path, payload, 6, export_loaded_textures, export_visual)
 
 
@@ -515,29 +521,37 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
             if v4_binary_changed or ufx_binary_changed:
                 refresh_material_bdt_crc(data)
         if model.cache_version == 4 and not direct_meshes:
-            material_model = parse_ugx_data(source_path, bytes(data))
-            before_layout = material_model
-            data, material_model = extend_hw1_uv_sets(data, material_model, export_obj.data)
+            before_layout = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=model)
+            data, material_model = extend_hw1_uv_sets(data, before_layout, export_obj.data)
             if topology_unchanged and material_model is not before_layout:
                 patch_mesh_vertices(data, material_model, export_obj)
+            del before_layout
         bounds_source = model
-        if not structural_change and (geometry_changed or not direct_meshes):
-            bounds_source = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=model)
+        if not structural_change and not topology_unchanged:
+            # Only the pre-rebuild bone overrides survive the topology pass.
+            bounds_source = copy.copy(model)
+            bounds_source.bones = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=material_model).bones
         if structural_change:
-            patched_model = parse_ugx_data(source_path, bytes(data))
+            patched_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=model)
             structural_model.bones = patched_model.bones
             structural_model.materials = patched_model.materials
+            del patched_model
             data = rebuild_topology_buffers(data, structural_model, export_obj, True, preserve_source_basis=True)
         elif not topology_unchanged:
             data = rebuild_topology_buffers(data, material_model, export_obj)
-        skeleton_target = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=model)
+        del structural_model, material_model
+        geometry_source = None if geometry_changed or not topology_unchanged or skeleton_resized else model
+        skeleton_target = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=geometry_source)
+        if topology_unchanged and (geometry_changed or not direct_meshes):
+            # No buffer rebuild intervened. Snapshot just the bone overrides
+            # before skeleton edits instead of decoding this same mesh twice.
+            bounds_source = copy.copy(model)
+            bounds_source.bones = copy.deepcopy(skeleton_target.bones)
         skeleton_changed = any(a.name != b.name or a.parent != b.parent or a.matrix != b.matrix
                                for a, b in zip(model.bones, skeleton_target.bones))
         skeleton_changed |= any(a.name != b.name or a.parent != b.parent or a.inverse_world != b.matrix
                                 for a, b in zip(skeleton_target.granny_info.bones, skeleton_target.bones))
         if skeleton_changed or skeleton_resized:
-            if geometry_changed or not topology_unchanged or skeleton_resized:
-                skeleton_target = parse_ugx_data(source_path, bytes(data))
             if skeleton_resized:
                 refresh_resized_bone_bounds(data, skeleton_target, skeleton_resized['bounds_overrides'])
             identity_model = copy.copy(skeleton_target)
@@ -545,6 +559,7 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
             for bone, native in zip(identity_model.bones, model.granny_info.bones):
                 bone.name = native.name
             indices = skeleton_resized['section_mesh_indices'] if skeleton_resized else section_mesh_indices(identity_model)
+            del identity_model
             names = skeleton_target.granny_info.models[0].mesh_names
             bindings = authored_granny_meshes(skeleton_target, names,
                        [[index for index, mesh in enumerate(indices) if mesh == slot] for slot in range(len(names))])
@@ -552,16 +567,19 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
             patched_grx = patch_granny_skeleton(source_grx, model.bones, skeleton_target.bones,
                                                 [mesh.bone_bindings for mesh in bindings], update_bindings=skeleton_resized)
             data = replace_ecf_chunk(data, 0x703, patched_grx)
-        canonical_model = parse_ugx_data(source_path, bytes(data))
+            canonical_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=skeleton_target)
+        else:
+            canonical_model = skeleton_target
+        del skeleton_target
         patched_metadata = patch_armature_skeleton_metadata(data, canonical_model, armature)
         if patched_metadata is not data:
             data = patched_metadata
-            canonical_model = parse_ugx_data(source_path, bytes(data))
+            canonical_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=canonical_model)
         if not structural_change and (geometry_changed or not direct_meshes):
             indices = skeleton_resized['section_mesh_indices'] if skeleton_resized else section_mesh_indices(model)
             data, bounds_changed = patch_edited_mesh_bounds(data, model, canonical_model, indices, bounds_source)
             if bounds_changed:
-                canonical_model = parse_ugx_data(source_path, bytes(data))
+                canonical_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=canonical_model)
         data = patch_tree_bounds(data, model, canonical_model)
         data, added_tangents = extend_hw1_tangents(data, canonical_model)
         if added_tangents:
@@ -594,7 +612,8 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
                 native = EcfFile.parse(bytes(data)).chunks[0x703].data
                 data = replace_ecf_chunk(data, 0x703, patch_granny_model_name(native, name))
         data = patch_armature_model_placement(data, canonical_model, armature)
-        updated_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=None if reordered_bones or skeleton_resized or added_tangents else model)
+        updated_model = parse_ugx_data(source_path, bytes(data), reuse_geometry_from=None if reordered_bones or skeleton_resized or added_tangents else canonical_model)
+        del canonical_model
         validate_game_ready_ugx_model(updated_model, model, allow_missing_skin_bindings=allow_missing_skin_bindings)
         updated_ecf = EcfFile.parse(bytes(data))
         instance_validator = validate_v4_instanced_index_buffer if updated_model.cache_version == 4 else validate_v6_instanced_index_buffer
@@ -605,6 +624,7 @@ def _export_ugx_copy(obj: bpy.types.Object, path: str, export_loaded_textures: b
         )
 
         refresh_changed_ecf_adlers(data, original)
+        del updated_ecf
         texture_outputs = write_ugx_with_textures(
             obj, path, data, updated_model.cache_version, export_loaded_textures, export_visual,
             xbox360, native if data == original else None)

@@ -2,17 +2,37 @@
 
 from __future__ import annotations
 from mathutils import Vector
+import struct
 from typing import Optional, Tuple
 from .vertices import (
     normalized_tuple,
-    write_half,
-    write_hw2_packed_normal,
-    write_hw2_packed_tangent,
-    write_vec2,
-    write_vec3,
+    encode_hw2_packed_normal_value,
+    encode_hw2_packed_tangent_value,
 )
 
 __all__ = ('orthonormal_tangent_tuple', 'normalized_game_vector', 'tangent_for_game_normal', 'v4_tangent_with_handedness', 'encoded_new_v4_vertex', 'encoded_new_v4_skinned_vertex', 'encoded_new_v6_vertex', 'encoded_new_v6_skinned_vertex')
+
+
+class PositionBounds:
+    """Keep only the extrema needed by both versions' cached bounds."""
+
+    def __init__(self):
+        self.low = self.high = None
+
+    def include(self, position: Tuple[float, float, float]):
+        if self.low is None:
+            self.low = list(position)
+            self.high = list(position)
+            return
+        for axis, value in enumerate(position):
+            if value < self.low[axis]:
+                self.low[axis] = value
+            elif value > self.high[axis]:
+                self.high[axis] = value
+
+    def extrema(self):
+        return [tuple(self.low), tuple(self.high)] if self.low is not None else []
+
 
 def orthonormal_tangent_tuple(
     normal: Tuple[float, float, float],
@@ -69,13 +89,8 @@ def encoded_new_v4_vertex(
     bitangent_sign: float = 1.0,
 ) -> bytes:
     normal = normalized_game_vector(normal, (0.0, 1.0, 0.0))
-    vertex = bytearray(36)
-    write_vec3(vertex, 0, 17, position)
-    write_half(vertex, 6, 1.0)
-    write_vec3(vertex, 8, 3, normal)
-    write_vec3(vertex, 20, 3, v4_tangent_with_handedness(normal, tangent, bitangent_sign))
-    write_vec2(vertex, 32, 16, uv)
-    return bytes(vertex)
+    tangent = v4_tangent_with_handedness(normal, tangent, bitangent_sign)
+    return struct.pack("<4e6f2e", *position, 1.0, *normal, *tangent, *uv)
 
 
 def encoded_new_v4_skinned_vertex(
@@ -87,16 +102,8 @@ def encoded_new_v4_skinned_vertex(
     tangent: Optional[Tuple[float, float, float]] = None,
     bitangent_sign: float = 1.0,
 ) -> bytes:
-    normal = normalized_game_vector(normal, (0.0, 1.0, 0.0))
-    vertex = bytearray(44)
-    write_vec3(vertex, 0, 17, position)
-    write_half(vertex, 6, 1.0)
-    write_vec3(vertex, 8, 3, normal)
-    write_vec3(vertex, 20, 3, v4_tangent_with_handedness(normal, tangent, bitangent_sign))
-    vertex[32:36] = raw_indices[:4].ljust(4, b"\0")
-    vertex[36:40] = raw_weights[:4].ljust(4, b"\0")
-    write_vec2(vertex, 40, 16, uv)
-    return bytes(vertex)
+    rigid = encoded_new_v4_vertex(position, normal, uv, tangent, bitangent_sign)
+    return rigid[:32] + raw_indices[:4].ljust(4, b"\0") + raw_weights[:4].ljust(4, b"\0") + rigid[32:]
 
 
 def encoded_new_v6_vertex(
@@ -108,13 +115,9 @@ def encoded_new_v6_vertex(
 ) -> bytes:
     normal = normalized_game_vector(normal, (0.0, 1.0, 0.0))
     tangent = orthonormal_tangent_tuple(normal, tangent or tangent_for_game_normal(normal))
-    vertex = bytearray(20)
-    write_vec3(vertex, 0, 17, position)
-    write_half(vertex, 6, 1.0)
-    write_vec2(vertex, 8, 16, uv)
-    write_hw2_packed_tangent(vertex, 12, tangent)
-    write_hw2_packed_normal(vertex, 16, normal, bitangent_sign)
-    return bytes(vertex)
+    return struct.pack("<6e2f", *position, 1.0, *uv,
+                       encode_hw2_packed_tangent_value(tangent),
+                       encode_hw2_packed_normal_value(normal, bitangent_sign))
 
 
 def encoded_new_v6_skinned_vertex(
@@ -126,8 +129,5 @@ def encoded_new_v6_skinned_vertex(
     tangent: Optional[Tuple[float, float, float]] = None,
     bitangent_sign: float = 1.0,
 ) -> bytes:
-    vertex = bytearray(28)
-    vertex[:20] = encoded_new_v6_vertex(position, normal, uv, tangent, bitangent_sign)
-    vertex[20:24] = raw_indices[:4].ljust(4, b"\0")
-    vertex[24:28] = raw_weights[:4].ljust(4, b"\0")
-    return bytes(vertex)
+    rigid = encoded_new_v6_vertex(position, normal, uv, tangent, bitangent_sign)
+    return rigid + raw_indices[:4].ljust(4, b"\0") + raw_weights[:4].ljust(4, b"\0")

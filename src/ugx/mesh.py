@@ -151,6 +151,15 @@ def mesh_bitangent_signs_by_vertex(mesh: bpy.types.Mesh) -> Dict[int, float]:
     }
 
 
+def rendered_vertex_indices(mesh: bpy.types.Mesh) -> Iterable[int]:
+    """Yield the referenced vertex indices in ascending order, once each."""
+    rendered = bytearray(len(mesh.vertices))
+    for tri in mesh.loop_triangles:
+        for index in tri.vertices:
+            rendered[index] = 1
+    return (index for index, used in enumerate(rendered) if used)
+
+
 def mesh_shape_key_layers(obj: bpy.types.Object):
     keys = obj.data.shape_keys
     if not keys or not keys.key_blocks:
@@ -164,10 +173,10 @@ def mesh_shape_key_layers(obj: bpy.types.Object):
         yield key, reference, group.index if group is not None else -1
 
 
-def mesh_vertex_export_co(obj: bpy.types.Object, vertex_index: int):
+def mesh_vertex_export_co(obj: bpy.types.Object, vertex_index: int, shape_layers=None):
     vertex = obj.data.vertices[vertex_index]
     co = vertex.co.copy()
-    for key, reference, group in mesh_shape_key_layers(obj):
+    for key, reference, group in mesh_shape_key_layers(obj) if shape_layers is None else shape_layers:
         value = float(key.value)
         if group >= 0:
             value *= next((entry.weight for entry in vertex.groups if entry.group == group), 0.)
@@ -184,13 +193,32 @@ def object_vertex_game_position(obj: bpy.types.Object, vertex_index: int) -> Tup
 
 
 def object_matrix_is_identity(obj: bpy.types.Object) -> bool:
-    matrix = ugx_model_matrix(obj)
+    return matrix_is_identity(ugx_model_matrix(obj))
+
+
+def matrix_is_identity(matrix):
     for row in range(4):
         for column in range(4):
             expected = 1.0 if row == column else 0.0
             if abs(float(matrix[row][column]) - expected) > 0.0000001:
                 return False
     return True
+
+
+class MeshPositionReader:
+    """Snapshot the object's transform and shape layers for a read-only export."""
+
+    def __init__(self, obj: bpy.types.Object):
+        self.obj = obj
+        self.matrix = ugx_model_matrix(obj).copy()
+        self.identity = matrix_is_identity(self.matrix)
+        self.shape_layers = tuple(mesh_shape_key_layers(obj))
+
+    def position(self, vertex_index: int) -> Tuple[float, float, float]:
+        co = mesh_vertex_export_co(self.obj, vertex_index, self.shape_layers)
+        if not self.identity:
+            co = self.matrix @ co
+        return blender_to_game_vec3(tuple(float(component) for component in co))
 
 
 def object_normal_game_vector(obj: bpy.types.Object, value: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -220,32 +248,65 @@ def blender_bitangent_sign_to_game(obj: bpy.types.Object, value: float) -> float
     return reflection_sign * (-1.0 if float(value) < 0.0 else 1.0)
 
 
+class MeshCornerReader:
+    """Read one export corner at a time, without copying Blender's loop arrays."""
+
+    def __init__(self, obj: bpy.types.Object, tangent_uv: str = "UV0"):
+        self.mesh = mesh = obj.data
+        self.normal_matrix = None
+        if tangent_uv == "UV0" and mesh.uv_layers.get("_HW1_Source_Tangent_UV") is not None:
+            tangent_uv = "_HW1_Source_Tangent_UV"
+        if tangent_uv and tangent_uv in mesh.uv_layers:
+            try:
+                mesh.calc_tangents(uvmap=tangent_uv)
+                self.direction_matrix = ugx_model_matrix(obj).to_3x3()
+                self.reflection_sign = -1.0 if self.direction_matrix.determinant() >= 0.0 else 1.0
+                self.normal_matrix = self.direction_matrix.inverted().transposed()
+            except Exception:
+                # Missing or unusable tangents use the writer's normal fallback.
+                self.normal_matrix = None
+        # calc_tangents may replace Blender's corner-layer storage.
+        self.uv_layers = {layer.name: mesh_uv_data(mesh, layer) for layer in mesh.uv_layers}
+        self.colors = mesh_color_attribute(mesh)
+
+    def uv(self, name: str, loop_index: int):
+        data, prop = self.uv_layers[name]
+        return mesh_uv_value(data, prop, loop_index)
+
+    def color(self, loop_index: int, vertex_index: int):
+        if self.colors is None:
+            return None
+        index = loop_index if self.colors.domain == "CORNER" else vertex_index
+        return tuple(self.colors.data[index].color)
+
+    def basis(self, loop_index: int):
+        if self.normal_matrix is None:
+            return None
+        loop = self.mesh.loops[loop_index]
+        try:
+            normal = self.normal_matrix @ Vector(loop.normal)
+            tangent = self.direction_matrix @ Vector(loop.tangent)
+            if normal.length_squared > 0.0:
+                normal.normalize()
+            if tangent.length_squared > 0.0:
+                tangent.normalize()
+            sign = self.reflection_sign * (-1.0 if loop.bitangent_sign < 0.0 else 1.0)
+        except Exception:
+            return None
+        if not all(math.isfinite(component) for component in (*normal, *tangent, sign)):
+            return None
+        normal = normalized_tuple(blender_to_game_vec3(normal), (0.0, 1.0, 0.0))
+        return normal, orthonormal_tangent_tuple(normal, blender_to_game_vec3(tangent)), sign
+
+
 def mesh_calculated_basis_by_loop_world(
     obj: bpy.types.Object,
     uv_layer: str = "UV0",
 ) -> Dict[int, Tuple[Tuple[float, float, float], Tuple[float, float, float], float]]:
-    mesh = obj.data
-    if uv_layer == 'UV0' and mesh.uv_layers.get('_HW1_Source_Tangent_UV') is not None:
-        uv_layer = '_HW1_Source_Tangent_UV'
-    if not mesh.uv_layers or uv_layer not in mesh.uv_layers:
+    reader = MeshCornerReader(obj, uv_layer)
+    if reader.normal_matrix is None:
         return {}
-    try:
-        mesh.calc_tangents(uvmap=uv_layer)
-    except Exception:
-        return {}
-    result = {}
-    for loop in mesh.loops:
-        try:
-            normal = object_normal_game_vector(obj, tuple(float(component) for component in loop.normal))
-            tangent = object_direction_game_vector(obj, tuple(float(component) for component in loop.tangent))
-            sign = blender_bitangent_sign_to_game(obj, float(loop.bitangent_sign))
-        except Exception:
-            continue
-        if not all(math.isfinite(component) for component in (*normal, *tangent, sign)):
-            continue
-        normal = normalized_tuple(normal, (0.0, 1.0, 0.0))
-        result[int(loop.index)] = (normal, orthonormal_tangent_tuple(normal, tangent), sign)
-    return result
+    return {i: basis for i in range(len(obj.data.loops)) if (basis := reader.basis(i)) is not None}
 
 
 def mesh_tangents_by_vertex_world(obj: bpy.types.Object) -> Dict[int, Tuple[float, float, float]]:
@@ -258,15 +319,17 @@ def mesh_tangents_by_vertex_world(obj: bpy.types.Object) -> Dict[int, Tuple[floa
 def mesh_calculated_normals_by_vertex_world(obj: bpy.types.Object) -> Dict[int, Tuple[float, float, float]]:
     mesh = obj.data
     mesh.update()
+    shape_layers = tuple(mesh_shape_key_layers(obj))
+    identity = object_matrix_is_identity(obj)
     accum: Dict[int, Vector] = {}
     for poly in mesh.polygons:
         vertices = list(poly.vertices)
         if len(vertices) < 3:
             continue
-        p0 = mesh_vertex_export_co(obj, vertices[0])
+        p0 = mesh_vertex_export_co(obj, vertices[0], shape_layers)
         for index in range(1, len(vertices) - 1):
-            p1 = mesh_vertex_export_co(obj, vertices[index])
-            p2 = mesh_vertex_export_co(obj, vertices[index + 1])
+            p1 = mesh_vertex_export_co(obj, vertices[index], shape_layers)
+            p2 = mesh_vertex_export_co(obj, vertices[index + 1], shape_layers)
             normal = (p1 - p0).cross(p2 - p0)
             if normal.length_squared <= 0.0000001:
                 continue
@@ -280,7 +343,7 @@ def mesh_calculated_normals_by_vertex_world(obj: bpy.types.Object) -> Dict[int, 
         else:
             normal.normalize()
         value = tuple(float(component) for component in normal)
-        if object_matrix_is_identity(obj):
+        if identity:
             result[vertex.index] = blender_to_game_vec3(value)
         else:
             result[vertex.index] = object_normal_game_vector(obj, value)
@@ -294,17 +357,19 @@ def mesh_calculated_tangents_by_vertex_world(obj: bpy.types.Object, uv_layer: st
     if not mesh.uv_layers or uv_layer not in mesh.uv_layers:
         return {}
     uv_data, uv_property = mesh_uv_data(mesh, mesh.uv_layers[uv_layer])
+    shape_layers = tuple(mesh_shape_key_layers(obj))
+    identity = object_matrix_is_identity(obj)
     accum: Dict[int, Vector] = {}
     for poly in mesh.polygons:
         if len(poly.loop_indices) < 3:
             continue
         poly_vertices = list(poly.vertices)
         poly_loops = list(poly.loop_indices)
-        p0 = mesh_vertex_export_co(obj, poly_vertices[0])
+        p0 = mesh_vertex_export_co(obj, poly_vertices[0], shape_layers)
         uv0 = Vector(mesh_uv_value(uv_data, uv_property, poly_loops[0]))
         for index in range(1, len(poly_vertices) - 1):
-            p1 = mesh_vertex_export_co(obj, poly_vertices[index])
-            p2 = mesh_vertex_export_co(obj, poly_vertices[index + 1])
+            p1 = mesh_vertex_export_co(obj, poly_vertices[index], shape_layers)
+            p2 = mesh_vertex_export_co(obj, poly_vertices[index + 1], shape_layers)
             uv1 = Vector(mesh_uv_value(uv_data, uv_property, poly_loops[index]))
             uv2 = Vector(mesh_uv_value(uv_data, uv_property, poly_loops[index + 1]))
             edge1 = p1 - p0
@@ -325,7 +390,7 @@ def mesh_calculated_tangents_by_vertex_world(obj: bpy.types.Object, uv_layer: st
             continue
         tangent.normalize()
         value = tuple(float(component) for component in tangent)
-        if object_matrix_is_identity(obj):
+        if identity:
             result[vertex_index] = blender_to_game_vec3(value)
         else:
             result[vertex_index] = object_direction_game_vector(obj, value)
@@ -361,11 +426,12 @@ def mesh_connected_vertices(mesh: bpy.types.Mesh, vertices: Iterable[int]) -> se
 
 def mesh_position_changed_vertices(model: UgxModel, obj: bpy.types.Object) -> set:
     result = set()
+    positions = MeshPositionReader(obj)
     vertex_base = 0
     for section in model.sections:
         for local_index, source_vertex in enumerate(section.vertices):
             vertex_index = vertex_base + local_index
-            if section_position_changed(section, local_index, object_vertex_game_position(obj, vertex_index)):
+            if section_position_changed(section, local_index, positions.position(vertex_index)):
                 result.add(vertex_index)
         vertex_base += len(section.vertices)
     return result

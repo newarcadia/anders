@@ -31,6 +31,18 @@ def uax_scalar_span_value(spans, ends, time):
     return inverse**3*a+3*inverse*inverse*ratio*b+3*inverse*ratio*ratio*c+ratio**3*d
 
 
+def may_have_pulses(spans, fps):
+    # All channels share a clock. Only discontinuities and narrow or adjacent
+    # native intervals can require the per-component pulse analysis.
+    for span in spans:
+        if span.end_value or (span.end-span.start)*fps < .011:
+            return True
+        start, end = struct.unpack('<II', struct.pack('<ff', span.start, span.end))
+        if end-start <= 1:
+            return True
+    return False
+
+
 def uax_pulse_channel(spans, component, fps, tolerance=1e-5):
     if not spans:
         return None
@@ -247,20 +259,32 @@ def add_uax_pulse_envelope(curve, spans, fps, windows):
     peak = float(np.max(np.abs(values)))
     if peak < 1e-6:
         return
-    # Equal-width ranges add detail without changing ordinary key edits.
-    modifier = curve.modifiers.new('ENVELOPE')
-    modifier.name = 'Subframe detail'
-    modifier.reference_value = 0.
-    modifier.default_min = 0.
+    # Blender reallocates the entire envelope for each added point. Share
+    # one endpoint between blocks for interpolation, but apply only one
+    # block at any representable frame, including the boundary itself.
     radius = 2.**math.ceil(math.log2(max(1., peak)))
-    modifier.default_max = radius
-    # Allocate separate frames before assigning nearby native timestamps.
-    for index in range(len(frames)):
-        modifier.control_points.add(float(index))
-    # Bulk writes avoid the invalid control-point callbacks in older Blender.
-    modifier.control_points.foreach_set('frame', frames.astype(np.float32))
-    modifier.control_points.foreach_set('min', values.astype(np.float32))
-    modifier.control_points.foreach_set('max', (values+radius).astype(np.float32))
+    frames = frames.astype(np.float32)
+    lower = values.astype(np.float32)
+    upper = (values+radius).astype(np.float32)
+    block_size = 4096 if len(frames) > 8192 else len(frames)
+    for start in range(0, max(1, len(frames)-1), block_size):
+        stop = min(start+block_size+1, len(frames))
+        modifier = curve.modifiers.new('ENVELOPE')
+        modifier.name = 'Subframe detail'
+        modifier.reference_value = 0.
+        modifier.default_min = 0.
+        modifier.default_max = radius
+        if start or stop < len(frames):
+            modifier.use_restricted_range = True
+            modifier.frame_end = (float(np.nextafter(frames[stop-1], np.float32(0)))
+                                  if stop < len(frames) else 1048574.)
+            modifier.frame_start = float(frames[start]) if start else -1048574.
+        points = modifier.control_points
+        for index in range(stop-start):
+            points.add(float(index))
+        points.foreach_set('frame', frames[start:stop])
+        points.foreach_set('min', lower[start:stop])
+        points.foreach_set('max', upper[start:stop])
     curve.id_data.update_tag()
 
 

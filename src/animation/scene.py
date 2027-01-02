@@ -13,16 +13,19 @@ from time import perf_counter
 import zlib
 import copy
 from bisect import bisect_left
+from collections import OrderedDict
 from ..errors import UgxError
 from .binding import granny_model_group_index, granny_track_index
 from .auxiliary import AUXILIARY_SOURCE, capture_uax_auxiliary_source
 from ..formats.granny import GrannyTransform, GrannyAnimationInfo, GrannyCurveInfo, GrannyTrackGroupInfo, GrannyTransformTrackInfo
 from ..formats.matrix import mat3_mul, mat4_inverse, mat4_mul, uax_matrix3_identity, uax_matrix4_identity
 from ..ugx.transforms import bone_rest_display_rows, game_rows_to_blender_matrix, parse_matrix_rows
+from ..ugx.model_space import ugx_model_matrix
 from ..ugx.scene import ugx_ordered_armature_bones
 from .actions import (
     blender_data_path_string,
     uax_action_signature,
+    uax_basis_signatures,
     uax_fcurve_signature,
     uax_armature_signature,
     uax_iter_action_fcurves,
@@ -37,14 +40,14 @@ from .curve_fitting import fit_bezier_steps, fit_bezier_batch_steps, native_bezi
 from .batch_sampling import NativePoseBatchSampler, channel_fit_errors, channel_matrices
 from .keyframes import (
     uax_frame, uax_reduce_scalar_keys, uax_bezier_channel_keys, uax_bezier_transform_keys,
-    uax_pulse_channel, add_uax_pulse_envelope,
+    may_have_pulses, uax_pulse_channel, add_uax_pulse_envelope,
 )
 from .channels import UaxSampleKeys, prepare_uax_track, sample_uax_keys, uax_curve_break_times
 from .local_sampling import local_channel_sampler, local_matrix_channels_representable
 from ..formats.granny_transform import granny_inverse_transform, granny_multiply_transforms, granny_retarget_transform, granny_transform_rows
 from ..ugx.transforms import granny_transform_from_local_rows
 
-__all__ = ('UaxArmatureBoneBinding', 'uax_frame', 'uax_reduce_scalar_keys', 'add_uax_fcurve', 'uax_target_armature', 'assign_uax_action', 'uax_armature_bindings', 'uax_binding_depth', 'uax_binding_receives_export_axis', 'uax_binding_for_track', 'uax_track_key_count', 'uax_all_key_times', 'uax_animation_sample_times', 'uax_find_key_interval', 'uax_eval_vec3', 'uax_eval_quaternion', 'uax_eval_mat3', 'uax_quaternion_to_game_rows', 'uax_track_local_rows', 'build_uax_sample_world_rows', 'uax_view_layer_update', 'uax_reset_pose_basis', 'uax_set_pose_sample', 'uax_matrix_values', 'uax_matrix_delta', 'uax_loc_rot_scale_matrix', 'uax_continuous_quaternion_values', 'bake_uax_pose_transform_action', 'bake_uax_matrix_basis_action', 'bake_uax_matrix_basis_steps', 'uax_curve_metadata', 'uax_track_group_metadata', 'set_uax_action_fake_user', 'expand_uax_action_channels', 'set_uax_action_metadata', 'focus_uax_armature_for_editing', 'uax_action_name', 'activate_uax_action', 'import_uax', 'uax_context_armature')
+__all__ = ('UaxArmatureBoneBinding', 'uax_frame', 'uax_reduce_scalar_keys', 'add_uax_fcurve', 'uax_target_armature', 'assign_uax_action', 'uax_armature_bindings', 'uax_binding_depth', 'uax_binding_receives_export_axis', 'uax_binding_for_track', 'uax_track_key_count', 'uax_all_key_times', 'uax_animation_sample_times', 'uax_find_key_interval', 'uax_eval_vec3', 'uax_eval_quaternion', 'uax_eval_mat3', 'uax_quaternion_to_game_rows', 'uax_track_local_rows', 'build_uax_sample_world_rows', 'uax_view_layer_update', 'uax_reset_pose_basis', 'uax_set_pose_sample', 'uax_matrix_values', 'uax_matrix_delta', 'uax_loc_rot_scale_matrix', 'uax_continuous_quaternion_values', 'bake_uax_pose_transform_action', 'bake_uax_matrix_basis_action', 'bake_uax_matrix_basis_steps', 'uax_pose_records', 'uax_curve_metadata', 'uax_track_group_metadata', 'set_uax_action_fake_user', 'expand_uax_action_channels', 'set_uax_action_metadata', 'focus_uax_armature_for_editing', 'uax_action_name', 'activate_uax_action', 'import_uax', 'uax_context_armature')
 
 @dataclass
 class UaxArmatureBoneBinding:
@@ -61,20 +64,25 @@ class UaxArmatureBoneBinding:
 
 def uax_tracks_for_armature(animation, armature, bindings_by_source, native_binding=False, *, bound_group_index=None):
     groups = animation.track_groups
-    if not groups:
+    if not groups and bound_group_index in (None, -1):
         return ([] if native_binding else animation.transform_tracks), -1
-    wanted = armature.get('hwek_ugx_granny_model_name')
-    if wanted is None and native_binding:
-        # Fresh UGX exports use the first authored bone as their model name.
-        bones = ugx_ordered_armature_bones(armature)
-        wanted = uax_source_name_for_bone(bones[0]) if bones else None
-    native = granny_model_group_index(groups, str(wanted)) if wanted is not None else -1
-    if native_binding and bound_group_index is not None:
-        native = int(bound_group_index)
-        if native != -1 and (not 0 <= native < len(groups) or groups[native].flags & 8):
+    if bound_group_index is not None:
+        # A renamed model can match a different group in the same clip.
+        # Always sample the group the imported action will actually patch.
+        native = bound_group_index
+        if native_binding and native == -1:
+            return [], -1
+        if type(native) is not int or not 0 <= native < len(groups) or groups[native].flags & 8:
             raise UgxError(f'Animation {animation.name}: its imported track group is unavailable.')
-    if native_binding and native < 0:
-        return [], -1
+    else:
+        wanted = armature.get('hwek_ugx_granny_model_name')
+        if wanted is None and native_binding:
+            # Fresh UGX exports use the first authored bone as their model name.
+            bones = ugx_ordered_armature_bones(armature)
+            wanted = uax_source_name_for_bone(bones[0]) if bones else None
+        native = granny_model_group_index(groups, str(wanted)) if wanted is not None else -1
+        if native_binding and native < 0:
+            return [], -1
     candidates = [index for index, group in enumerate(groups) if not group.flags & 8]
     if native >= 0:
         index = native
@@ -150,16 +158,14 @@ def add_uax_fcurve(action: bpy.types.Action, data_path: str, index: int, keys: L
     points = getattr(fcurve, "keyframe_points", None)
     if points is None:
         return False
-    if len(points) == 0:
+    if not points and hasattr(points, 'add'):
+        points.add(len(keys))
         try:
-            points.add(len(keys))
             points.foreach_set("co", [component for frame, value in keys for component in (float(frame), float(value))])
-        except Exception:
-            for frame, value in keys:
-                try:
-                    points.insert(float(frame), float(value), options={"FAST"})
-                except TypeError:
-                    points.insert(float(frame), float(value))
+        except (AttributeError, TypeError, RuntimeError):
+            # Allocation succeeded. Inserting again would leave blank keys.
+            for point, pair in zip(points, keys):
+                point.co = pair
     else:
         for frame, value in keys:
             try:
@@ -174,10 +180,8 @@ def add_uax_fcurve(action: bpy.types.Action, data_path: str, index: int, keys: L
         free = [bpy.types.Keyframe.bl_rna.properties['handle_left_type'].enum_items['FREE'].value] * len(points)
         points.foreach_set('handle_left_type', free)
         points.foreach_set('handle_right_type', free)
-    if handles is not None:
         points.foreach_set('handle_left', [v for left, _right in handles for v in left])
         points.foreach_set('handle_right', [v for _left, right in handles for v in right])
-    if handles is not None:
         # These keys are already ordered and have explicit free handles.
         # FCurve.update also deletes nearby keys, including a loop reset.
         action.update_tag()
@@ -570,8 +574,8 @@ def uax_channel_fit_error(expected, actual):
     return error
 
 
-def add_uax_native_channel(action, data_path, index, group, armature, spans, component, fps, curve_collection=None, prepared_keys=None):
-    pulse = uax_pulse_channel(spans, component, fps)
+def add_uax_native_channel(action, data_path, index, group, armature, spans, component, fps, curve_collection=None, prepared_keys=None, *, check_pulses=True):
+    pulse = uax_pulse_channel(spans, component, fps) if check_pulses else None
     try:
         if pulse is None:
             keys, handles, interpolations = (prepared_keys if prepared_keys is not None else
@@ -614,12 +618,14 @@ def bake_uax_pose_transform_action(
         spans = fitted_spans.get(binding.blender_name, []) if fitted_spans is not None else []
         if spans:
             escaped_name = blender_data_path_string(binding.blender_name)
+            check_pulses = may_have_pulses(spans, fps)
             transform_keys = uax_bezier_transform_keys(spans, fps, jump_tolerance=1e-5)
             for channel, count, offset in (('location', 3, 0), ('rotation_quaternion', 4, 3), ('scale', 3, 7)):
                 for index in range(count):
                     data_path = f'pose.bones["{escaped_name}"].{channel}'
                     added_keys = add_uax_native_channel(action, data_path, index, binding.blender_name,
-                                                       armature, spans, offset+index, fps, curve_collection, transform_keys[offset+index])
+                                                       armature, spans, offset+index, fps, curve_collection, transform_keys[offset+index],
+                                                       check_pulses=check_pulses)
                     if added_keys:
                         fcurve_count += 1
                         key_count += added_keys
@@ -659,6 +665,37 @@ def bake_uax_pose_transform_action(
     }
 
 
+def uax_pose_records(armature, ordered_bindings, tracks_by_bone, matched):
+    """Build the same constant and animated bone bases in both directions."""
+    sample_bones = []
+    axis = Matrix(((-1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
+    # Native roots are already in model space. Remove the same object
+    # transform used during export before applying the pose to this rig.
+    try:
+        model = ugx_model_matrix(armature)
+        if not model.is_identity:
+            axis = model.inverted() @ axis
+    except ValueError as exc:
+        raise UgxError("The armature transform is singular. Check its scale before importing UAX.") from exc
+    bone_local = Matrix.Diagonal((-1, 1, 1, 1))
+    for binding in ordered_bindings:
+        bone = armature.data.bones.get(binding.blender_name)
+        if bone is None:
+            continue
+        correction = None
+        if binding.blender_name in matched:
+            source_rest = game_rows_to_blender_matrix(binding.rest_world_rows)
+            import_rest = game_rows_to_blender_matrix(binding.import_world_rows or binding.rest_world_rows)
+            correction = bone_local @ source_rest.inverted_safe() @ import_rest
+        track = tracks_by_bone.get(binding.blender_name)
+        rest_local = Matrix(binding.rest_local_rows).transposed()
+        constant = track is None or all(len(keys) <= 1 for keys in (track.position_keys, track.rotation_keys, track.scale_shear_keys))
+        if constant and track is not None:
+            rest_local = uax_track_local_matrix(track, 0.0, rest_local)
+        sample_bones.append((binding, bone, correction, track if not constant else None, rest_local))
+    return sample_bones, axis, bone_local
+
+
 def bake_uax_matrix_basis_steps(
     action: Optional[bpy.types.Action],
     animation: GrannyAnimationInfo,
@@ -674,7 +711,7 @@ def bake_uax_matrix_basis_steps(
     # Deferred preparation must keep the same group as an eager import, even
     # when the model's export identity changes before its curves are loaded.
     bound_group_index = (editable_action.get('hwek_uax_target_group_index')
-                         if native_binding and editable_action is not None and editable_action.get('hwek_uax_pending') else None)
+                         if editable_action is not None and editable_action.get('hwek_uax_pending') else None)
     source_tracks, group_index = uax_tracks_for_armature(animation, armature, bindings_by_source, native_binding,
                                                        bound_group_index=bound_group_index)
     track_names_by_bone = uax_bone_track_names(armature, source_tracks)
@@ -724,31 +761,17 @@ def bake_uax_matrix_basis_steps(
                                           if uax_binding_for_track(track.name, bindings_by_source) is not None]
     samples = uax_animation_sample_times(sampled_animation)
     basis_samples: Dict[str, List[Tuple[float, Matrix]]] = {binding.blender_name: [] for binding in matched_bindings}
-    sample_bones = []
-    axis = Matrix(((-1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
-    bone_local = Matrix.Diagonal((-1, 1, 1, 1))
-    for binding in sorted(bindings, key=lambda item: uax_binding_depth(item, bindings_by_source)):
-        bone = armature.data.bones.get(binding.blender_name)
-        if bone is None:
-            continue
-        correction = None
-        if binding.blender_name in basis_samples:
-            source_rest = game_rows_to_blender_matrix(binding.rest_world_rows)
-            import_rest = game_rows_to_blender_matrix(binding.import_world_rows or binding.rest_world_rows)
-            correction = bone_local @ source_rest.inverted_safe() @ import_rest
-        track = tracks_by_bone.get(binding.blender_name)
-        rest_local = Matrix(binding.rest_local_rows).transposed()
-        constant = track is None or all(len(keys) <= 1 for keys in (track.position_keys, track.rotation_keys, track.scale_shear_keys))
-        if constant and track is not None:
-            rest_local = uax_track_local_matrix(track, 0.0, rest_local)
-        sample_bones.append((binding, bone, correction, track if not constant else None, rest_local))
+    ordered = sorted(bindings, key=lambda item: uax_binding_depth(item, bindings_by_source))
+    sample_bones, axis, bone_local = uax_pose_records(armature, ordered, tracks_by_bone, basis_samples)
     fast_samplers, fast_sample_times, fast_parents, corrections = {}, {}, {}, {}
     projected_samplers = {}
     max_channel_decompose_error = 0.0
-    for binding, bone, _correction, track, rest_local in sample_bones:
-        source_rest = game_rows_to_blender_matrix(binding.rest_world_rows)
-        import_rest = game_rows_to_blender_matrix(binding.import_world_rows or binding.rest_world_rows)
-        right = bone_local @ source_rest.inverted_safe() @ import_rest
+    for binding, bone, correction, track, rest_local in sample_bones:
+        right = correction
+        if right is None:
+            source_rest = game_rows_to_blender_matrix(binding.rest_world_rows)
+            import_rest = game_rows_to_blender_matrix(binding.import_world_rows or binding.rest_world_rows)
+            right = bone_local @ source_rest.inverted_safe() @ import_rest
         corrections[bone.name] = right
         parent = bone.parent
         eligible = (bone.use_inherit_rotation and bone.inherit_scale == 'FULL' and bone.use_local_location
@@ -781,7 +804,7 @@ def bake_uax_matrix_basis_steps(
             if track is None:
                 constant = sampler(0.0)
                 sampler = lambda _time, left_limit=False, constant=constant: constant
-        if sampler is not None and _correction is None and uax_matrix_delta(left @ rest_local @ right, Matrix.Identity(4)) > 1e-5:
+        if sampler is not None and correction is None and uax_matrix_delta(left @ rest_local @ right, Matrix.Identity(4)) > 1e-5:
             sampler = None
         fast_parents[bone.name] = sampler is not None and faithful_parent
         if sampler is not None and binding.blender_name in basis_samples:
@@ -800,7 +823,7 @@ def bake_uax_matrix_basis_steps(
             name = binding.blender_name
             if name not in batch_samplers and name not in batch_sampler.excluded:
                 batch_samplers[name] = lambda times, left_limit=False, name=name: batch_sampler.sample(name, times, left_limit)
-    batch_values = {}
+    batch_endpoints = {}
     batch_basis_deltas = {}
     sample_bones_by_target = {}
     slow_sample_times = {}
@@ -821,7 +844,7 @@ def bake_uax_matrix_basis_steps(
                 for keys in (track.position_keys, track.rotation_keys, track.scale_shear_keys):
                     times.update(min(samples[-1], max(0., time)) for time in keys.times)
         slow_sample_times[binding.blender_name] = sorted(times)
-    sample_cache = {}
+    sample_cache = OrderedDict()
     inherited_breaks = {}
     for binding, _bone, _correction, _track, _rest in sample_bones:
         inherited_breaks[binding.blender_name] = (track_breaks.get(binding.blender_name, set()) |
@@ -833,7 +856,10 @@ def bake_uax_matrix_basis_steps(
         if cached is None:
             worlds, pose_matrices, channels = {}, {}, {}
             sample_cache[cache_key] = (worlds, pose_matrices, channels)
+            if len(sample_cache) > 64:
+                sample_cache.popitem(last=False)
         else:
+            sample_cache.move_to_end(cache_key)
             worlds, pose_matrices, channels = cached
             if target_name in channels:
                 return channels
@@ -872,7 +898,7 @@ def bake_uax_matrix_basis_steps(
             sampler = batch_samplers.get(binding.blender_name)
             if sampler is not None:
                 values = sampler(times)
-                batch_values[binding.blender_name] = values
+                batch_endpoints[binding.blender_name] = values[-2:].copy()
                 matrices = channel_matrices(values).astype('float32')
                 batch_basis_deltas[binding.blender_name] = float(abs(matrices-matrices[0]).max())
                 basis_samples[binding.blender_name] = [(uax_frame(times[index], fps), Matrix(matrices[index].tolist()))
@@ -909,7 +935,7 @@ def bake_uax_matrix_basis_steps(
                 else:
                     breaks = inherited_breaks.get(binding.blender_name, set())
                     times = slow_sample_times[binding.blender_name]
-                last_values = batch_values[binding.blender_name][-2:]
+                last_values = batch_endpoints.pop(binding.blender_name)
                 keep_end_break = len(times) > 2 and channel_fit_errors(last_values[:1], last_values[1:])[0] > 1e-5
             elif sampler is None:
                 sampler = lambda time, left_limit=False: sample_pose(time, binding.blender_name, left_limit)[binding.blender_name]
@@ -928,9 +954,10 @@ def bake_uax_matrix_basis_steps(
                 fitting = native_bezier_steps(times, sampler, channel_fit_errors)
             elif use_batch and binding.blender_name in projected_samplers:
                 fitting = fit_native_candidate_steps(editable_times, projected_samplers[binding.blender_name], sampler,
-                    channel_fit_errors, check_times, breaks)
+                    channel_fit_errors, check_times, breaks, native_times=times)
             else:
-                fitting = (fit_bezier_batch_steps(editable_times, sampler, channel_fit_errors, check_times, breaks)
+                fitting = (fit_bezier_batch_steps(editable_times, sampler, channel_fit_errors, check_times, breaks,
+                                                 native_times=times)
                     if use_batch else fit_bezier_steps(editable_times, sampler,
                     uax_channel_fit_error, (3,), check_times=check_times,
                     sample_left=lambda time: sampler(time, True) if time in breaks else None, native_clock=True))
@@ -1005,6 +1032,7 @@ def bake_uax_matrix_basis_steps(
         "editable_fcurve_count": editable_bake["fcurve_count"],
         "editable_key_count": editable_bake["key_count"],
         "editable_max_decompose_error": max(max_channel_decompose_error, editable_bake["max_decompose_error"]),
+        "projected_bones": sorted(set(batch_samplers) - local_batch_names) if max_channel_decompose_error > 1e-5 else [],
         "max_basis_delta": max_basis_delta,
         "mode": "pose_trs" if editable_action is not None else "matrix_basis",
     }
@@ -1123,6 +1151,8 @@ def set_uax_action_metadata(
     action["hwek_uax_editable_fcurves"] = bake.get("editable_fcurve_count", 0)
     action["hwek_uax_editable_key_count"] = bake.get("editable_key_count", 0)
     action["hwek_uax_editable_decompose_error"] = bake.get("editable_max_decompose_error", 0.0)
+    if bake.get("projected_bones"):
+        action["hwek_uax_projected_bones"] = json.dumps(bake["projected_bones"])
     action["hwek_uax_max_basis_delta"] = bake.get("max_basis_delta", 0.0)
     action["hwek_uax_matched_tracks"] = json.dumps(bake["matched_tracks"])
     action["hwek_uax_missing_tracks"] = json.dumps(bake["missing_tracks"])
@@ -1387,11 +1417,14 @@ def import_uax(
         action["hwek_uax_source_snapshot"] = zlib.compress(uax.xbox_source or uax.original_bytes).hex()
         if uax.xbox_source:
             action["hwek_uax_xbox360"] = True
-        action['hwek_uax_signature_version'] = 2
+        action['hwek_uax_signature_version'] = 3
         curve_signatures = [(curve, uax_fcurve_signature(curve)) for curve in uax_iter_action_fcurves(action)]
         action["hwek_uax_import_action_signature"] = uax_action_signature(action, curve_signatures)
         action["hwek_uax_import_armature_signature"] = uax_armature_signature(armature_target)
         action["hwek_uax_import_track_signatures"] = json.dumps(uax_track_action_signatures(action, armature_target, curve_signatures))
+        basis = uax_basis_signatures(action, armature_target, curve_signatures)
+        if basis:
+            action['hwek_uax_import_basis_signatures'] = json.dumps(basis)
         action["hwek_uax_import_fps"] = fps
         if action.get('hwek_uax_pending'):
             action['hwek_uax_deferred_metadata'] = json.dumps({name: action.get(name) for name in (

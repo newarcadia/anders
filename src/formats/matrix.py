@@ -7,11 +7,15 @@ from ..errors import UgxError
 __all__ = ('mat4_mul', 'mat3_mul', 'mat3_inverse', 'mat4_inverse', 'uax_matrix4_identity', 'uax_matrix3_identity')
 
 def mat4_mul(left: List[List[float]], right: List[List[float]]) -> List[List[float]]:
-    return [[sum(left[row][k] * right[k][column] for k in range(4)) for column in range(4)] for row in range(4)]
+    a, b, c, d = right[:4]
+    return [[sum((r[0]*a[j], r[1]*b[j], r[2]*c[j], r[3]*d[j])) for j in range(4)]
+            for r in left[:4]]
 
 
 def mat3_mul(left: List[List[float]], right: List[List[float]]) -> List[List[float]]:
-    return [[sum(left[row][k] * right[k][column] for k in range(3)) for column in range(3)] for row in range(3)]
+    a, b, c = right[:3]
+    return [[sum((r[0]*a[j], r[1]*b[j], r[2]*c[j])) for j in range(3)]
+            for r in left[:3]]
 
 
 def mat3_inverse(matrix: List[List[float]]) -> List[List[float]]:

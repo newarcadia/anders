@@ -8,6 +8,7 @@ from .skeleton_order import bone_headers
 from .skeleton_patch import patch_granny_skeleton
 from .skeleton_resize import refresh_resized_bone_bounds
 from .skin import vertex_group_from_section_bone, vertex_group_from_source_bone
+from .skin_layout import extend_accessory_bone_range
 
 __all__ = ('patch_edited_mesh_bounds',)
 
@@ -18,8 +19,10 @@ def vertex_influences(model, section, vertex):
         return {bone if bone is not None else 0: 1.} if model.bones else {}
     result = {}
     for encoded, weight in zip(vertex.bone_indices, vertex.bone_weights):
+        if not (weight > 0.0):
+            continue
         bone = vertex_group_from_source_bone(section, encoded, len(model.bones))
-        if bone is not None and weight > 0:
+        if bone is not None:
             result[bone] = result.get(bone, 0.) + weight
     return result
 
@@ -32,18 +35,41 @@ def patch_edited_mesh_bounds(data, source, target, section_mesh_indices, bounds_
     edited_sections = set()
     for index, (before, after) in enumerate(zip(source.sections, target.sections)):
         different_count = len(before.vertices) != len(after.vertices)
-        for vertex_index in range(max(len(before.vertices), len(after.vertices))):
-            old = before.vertices[vertex_index] if vertex_index < len(before.vertices) else None
-            new = after.vertices[vertex_index] if vertex_index < len(after.vertices) else None
-            old_skin = vertex_influences(source, before, old) if old is not None else {}
-            new_skin = vertex_influences(target, after, new) if new is not None else {}
-            if not different_count and old.pos == new.pos and old_skin == new_skin:
+        if before.rigid_only and after.rigid_only and before.vertices and after.vertices:
+            # One binding governs the entire rigid section. Stop comparing
+            # positions at the first edit; no other bones can be affected.
+            old_skin = vertex_influences(source, before, before.vertices[0])
+            new_skin = vertex_influences(target, after, after.vertices[0])
+            if not different_count and old_skin == new_skin and all(
+                    old.pos == new.pos for old, new in zip(before.vertices, after.vertices)):
                 continue
-            edited_sections.add(index)
-            bones = set(old_skin) | set(new_skin)
-            affected_bones.update(bones)
-            mesh = section_mesh_indices[index]
-            mesh_bones.setdefault(mesh, set()).update(bones)
+            changed_bones = set(old_skin) | set(new_skin)
+        else:
+            same_palette = (not different_count and not before.rigid_only and not after.rigid_only
+                            and before.cache_version == after.cache_version
+                            and len(source.bones) == len(target.bones)
+                            and before.local_to_global_bones == after.local_to_global_bones)
+            changed_bones = set()
+            changed = False
+            for vertex_index in range(max(len(before.vertices), len(after.vertices))):
+                old = before.vertices[vertex_index] if vertex_index < len(before.vertices) else None
+                new = after.vertices[vertex_index] if vertex_index < len(after.vertices) else None
+                if (same_palette and old.pos == new.pos and old.bone_indices == new.bone_indices
+                        and old.bone_weights == new.bone_weights):
+                    continue
+                old_skin = vertex_influences(source, before, old) if old is not None else {}
+                new_skin = vertex_influences(target, after, new) if new is not None else {}
+                if not different_count and old.pos == new.pos and old_skin == new_skin:
+                    continue
+                changed = True
+                changed_bones.update(old_skin)
+                changed_bones.update(new_skin)
+            if not changed:
+                continue
+        edited_sections.add(index)
+        affected_bones.update(changed_bones)
+        mesh = section_mesh_indices[index]
+        mesh_bones.setdefault(mesh, set()).update(changed_bones)
     if not edited_sections:
         return data, False
     if any(bone.big_endian for bone in target.bones):
@@ -67,31 +93,33 @@ def patch_edited_mesh_bounds(data, source, target, section_mesh_indices, bounds_
     accessory_count, _, accessories = struct.unpack_from('<IIQ', cached, header + 16)
     for index in edited_sections:
         section = target.sections[index]
-        skins = [vertex_influences(target, section, vertex) for vertex in section.vertices]
-        used = {bone for skin in skins for bone in skin}
+        used = set()
+        influences = 0
+        for vertex in section.vertices:
+            skin = vertex_influences(target, section, vertex)
+            used.update(skin)
+            influences = max(influences, len(skin))
         if not used:
             continue
-        influences = max(map(len, skins))
         if not section.rigid_only and influences > section.max_bones:
             struct.pack_into('<i', cached, section.max_bones_offset - cached_chunk.offset, influences)
         if 0 <= section.accessory_index < accessory_count:
             offset = accessories + section.accessory_index * 24
-            first, count = struct.unpack_from('<ii', cached, offset)
-            if count:
-                used.update((first, first + count - 1))
-            struct.pack_into('<ii', cached, offset, min(used), max(used) - min(used) + 1)
+            extend_accessory_bone_range(cached, offset, target.cache_version, used)
     data = replace_ecf_chunk(data, 0x700, bytes(cached))
 
     if target.granny_info.models:
         names = target.granny_info.models[0].mesh_names
-        groups = [[index for index, mesh in enumerate(section_mesh_indices) if mesh == slot]
-                  for slot in range(len(names))]
-        authored = authored_granny_meshes(target, names, groups)
-        required = []
-        for index, mesh in enumerate(authored):
-            bones = mesh_bones.get(index)
-            binding_names = {target.bones[bone].name for bone in bones} if bones else set()
-            required.append([binding for binding in mesh.bone_bindings if binding.bone_name in binding_names] if bones else None)
+        # Include every section of a changed mesh (including other LODs),
+        # but leave unrelated mesh bindings entirely untouched.
+        required = [None] * len(names)
+        for index, bones in mesh_bones.items():
+            if not bones or not 0 <= index < len(names):
+                continue
+            sections = [i for i, mesh in enumerate(section_mesh_indices) if mesh == index]
+            mesh, = authored_granny_meshes(target, [names[index]], [sections])
+            binding_names = {target.bones[bone].name for bone in bones}
+            required[index] = [binding for binding in mesh.bone_bindings if binding.bone_name in binding_names]
         native = file.chunks[0x703].data
         native = patch_granny_skeleton(native, target.bones, target.bones, required, update_bindings=True)
         data = replace_ecf_chunk(data, 0x703, native)

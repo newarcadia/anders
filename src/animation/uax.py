@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import List
+from typing import Sequence
 import os
 import struct
+import sys
+from array import array
 from ..errors import UgxError
 from ..formats.ecf import EcfFile, UAX_FILE_ID, build_ecf_file
 from ..formats.xbox_granny import convert_granny, is_xbox_granny
@@ -60,16 +62,30 @@ UAX_CURVE_SCHEMA_DEFS = {
 }
 
 
-def write_uax_float_curve(writer: GrxWriter, knots: List[float], controls: List[float], degree: int = 1) -> int:
+def _pack_float32_into(target, offset, values):
+    if isinstance(values, array) and values.typecode == 'f' and sys.byteorder == 'little':
+        target[offset:offset+4*len(values)] = memoryview(values).cast('B')
+        return
+    # Expanding an entire dense channel as positional arguments would box
+    # every value at once, undoing the compact storage used during fitting.
+    block_size = 4096
+    for start in range(0, len(values), block_size):
+        block = values[start:start+block_size]
+        struct.pack_into(f"<{len(block)}f", target, offset+4*start, *block)
+
+
+def write_uax_float_curve(writer: GrxWriter, knots: Sequence[float], controls: Sequence[float], degree: int = 1) -> int:
     if not knots:
         knots = [0.0]
-    packed_controls = struct.pack(f"<{len(controls)}f", *controls)
+    packed_controls = bytearray(len(controls)*4)
+    _pack_float32_into(packed_controls, 0, controls)
     if controls and len(controls) % len(knots) == 0:
         dimension = len(controls)//len(knots)
         first = packed_controls[:dimension*4]
         # Compare serialized controls so reducing a constant channel keeps
         # every native float32 component, including signed zero, unchanged.
-        if packed_controls == first*len(knots):
+        # Non-overlapping copies must cover the entire buffer.
+        if packed_controls.count(first) == len(knots):
             curve_offset = writer.reserve(16, 16)
             struct.pack_into('<BBh', writer.data, curve_offset, 3, 0, 0)
             controls_offset = writer.reserve(len(first), 16)
@@ -81,7 +97,7 @@ def write_uax_float_curve(writer: GrxWriter, knots: List[float], controls: List[
     # interpolation independently of the serialized curve family.
     struct.pack_into("<BBh", writer.data, curve_offset, 1, degree, 0)
     knots_offset = writer.reserve(len(knots) * 4, 16)
-    struct.pack_into(f"<{len(knots)}f", writer.data, knots_offset, *knots)
+    _pack_float32_into(writer.data, knots_offset, knots)
     controls_offset = writer.reserve(len(controls) * 4, 16)
     writer.data[controls_offset:controls_offset+len(packed_controls)] = packed_controls
     write_grx_array_header(writer.data, curve_offset + 4, len(knots), knots_offset)

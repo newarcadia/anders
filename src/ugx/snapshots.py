@@ -62,10 +62,24 @@ def mesh_state(obj):
     digest.update(repr(tuple(tuple(row) for row in ugx_model_matrix(obj))).encode())
     digest.update(repr([(group.index, group.name) for group in obj.vertex_groups]).encode())
     if obj.vertex_groups:
+        # Buffer the same little-endian records in bounded blocks. Most rigid
+        # vertices have exactly one group, so pack that record in one call.
+        records = bytearray()
+        single = struct.Struct('<IIf').pack
         for vertex in mesh.vertices:
-            digest.update(struct.pack('<I', len(vertex.groups)))
-            for group in vertex.groups:
-                digest.update(struct.pack('<If', group.group, group.weight))
+            groups = vertex.groups
+            count = len(groups)
+            if count == 1:
+                group = groups[0]
+                records.extend(single(1, group.group, group.weight))
+            else:
+                records.extend(struct.pack('<I', count))
+                for group in groups:
+                    records.extend(struct.pack('<If', group.group, group.weight))
+            if len(records) >= 65536:
+                digest.update(records)
+                records.clear()
+        digest.update(records)
     entries = json.loads(obj.get('hwek_ugx_sections', '[]'))
     digest.update(repr([(entry.get('source_section_index'), entry.get('vertex_start'), entry.get('vertex_count'),
                          entry.get('face_start'), entry.get('face_count')) for entry in entries]).encode())

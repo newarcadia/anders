@@ -6,6 +6,7 @@ import zlib
 import bpy
 from ..errors import UgxError
 from ..animation.export import prepare_uax_export
+from ..formats.files import LastPayloadCache
 from ..formats.vis import encode_visual_document, read_visual_document
 from .paths import find_visual_documents, visual_resource_name, visual_resource_roots
 from .scene import apply_visual_document_edits, load_visual_document, visual_owner, visual_text
@@ -16,7 +17,7 @@ __all__ = ('prepare_visual_export',)
 
 def animation_destination(root, reference):
     path = PurePosixPath(reference.replace('\\', '/'))
-    if path.is_absolute() or '..' in path.parts or any(':' in part for part in path.parts):
+    if not path.parts or path.is_absolute() or '..' in path.parts or any(':' in part for part in path.parts):
         raise UgxError(f'VIS animation path must be relative to the game resource root: {reference}')
     target = root.joinpath(*path.parts)
     return target if target.suffix.casefold() == '.uax' else target.with_name(target.name + '.uax')
@@ -26,20 +27,74 @@ def animation_reference_key(reference):
     return reference.replace('\\', '/').casefold().removesuffix('.uax')
 
 
-def animation_link_nodes(models, action, reference):
-    bindings = json.loads(action.get('hwek_vis_animation_bindings', '[]'))
-    selected = {(binding['model'], binding['state'], binding['exit_action'].casefold()) for binding in bindings}
-    result = []
-    for model in models:
-        for animation in model.findall('anim'):
-            identity = (model.get('name', ''), animation.get('type', ''), animation.get('exitAction', 'Loop').casefold())
-            if selected and identity not in selected:
-                continue
-            for asset in animation.findall('asset'):
-                node = asset.find('file')
-                if asset.get('type', '').casefold() in ('anim', 'granny') and node is not None and animation_reference_key(node.text or '') == animation_reference_key(reference):
-                    result.append(node)
-    return result
+class AnimationLinks:
+    """Index the VIS states once, preserving the original XML until a split."""
+
+    def __init__(self, models, root, folder):
+        self.prefix = root.name.casefold() + '/'
+        self.relative = folder.relative_to(root).as_posix()
+        self.references = {}
+        self.nodes = {}
+        for model in models:
+            for animation in model.findall('anim'):
+                for asset in animation.findall('asset'):
+                    file = asset.find('file')
+                    if asset.get('type', '').casefold() in ('anim', 'granny') and file is not None and file.text:
+                        self.add(model, animation, file)
+
+    def resource(self, reference):
+        # The reader accepts local filenames and explicit art/data prefixes.
+        resource = reference.strip().replace('\\', '/')
+        if self.prefix in ('art/', 'data/') and resource.casefold().startswith(self.prefix):
+            resource = resource[len(self.prefix):]
+        elif '/' not in resource and self.relative != '.':
+            resource = f'{self.relative}/{resource}'
+        return resource.replace('/', '\\') if '\\' in reference else resource
+
+    def add(self, model, animation, file):
+        identity = (model.get('name', ''), animation.get('type', ''), animation.get('exitAction', 'Loop').casefold())
+        resource = self.resource(file.text)
+        key = animation_reference_key(resource)
+        self.references[key] = resource
+        self.nodes.setdefault(key, []).append((identity, file))
+        return key
+
+    def for_action(self, action, target):
+        selected = set()
+        keys = {}
+        try:
+            for binding in json.loads(action.get('hwek_vis_animation_bindings', '[]')):
+                selected.add((binding['model'], binding['state'], binding['exit_action'].casefold()))
+                if binding.get('reference'):
+                    key = animation_reference_key(self.resource(binding['reference']))
+                    if key in self.nodes:
+                        keys[key] = None
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise UgxError(f'Action {action.name} has invalid VIS animation bindings. Reimport the VIS.') from exc
+        if not keys:
+            origin = str(action.get('hwek_uax_source_path', ''))
+            reference = visual_resource_name(origin) if origin else action.name
+            key = animation_reference_key(self.resource(reference))
+            if key not in self.nodes:
+                if action.get('hwek_vis_unlinked') and not str(action.get('vis_type', '')).strip():
+                    return {animation_reference_key(reference): (reference, [])}
+                key = self.create(target, action, reference)
+            keys[key] = None
+        linked = {}
+        for key in keys:
+            nodes = [node for identity, node in self.nodes[key] if not selected or identity in selected]
+            linked[key] = self.references[key], nodes
+        return linked
+
+    def create(self, target, action, reference):
+        state = str(action.get('vis_type', action.name))
+        animation = ET.SubElement(target, 'anim', type=state, exitAction=str(action.get('vis_exitAction', 'Loop')),
+                                  tweenTime=str(action.get('vis_tweenTime', '10')), tweenToAnimation='')
+        asset = ET.SubElement(animation, 'asset', type='Anim')
+        file = ET.SubElement(asset, 'file')
+        file.text = reference
+        ET.SubElement(asset, 'weight').text = '1'
+        return self.add(target, animation, file)
 
 
 def split_animation_reference(reference, action, reserved):
@@ -56,7 +111,7 @@ def split_animation_reference(reference, action, reserved):
     return candidate.replace('/', '\\') if '\\' in reference else candidate
 
 
-def prepare_visual_export(obj, path, model_path=None, binary=None, animations=True, *, xbox360=None):
+def prepare_visual_export(obj, path, model_path=None, binary=None, animations=True, *, xbox360=None, spool=None):
     owner = visual_owner(obj)
     if owner is None:
         raise UgxError('Select a model or armature before exporting VIS.')
@@ -126,34 +181,23 @@ def prepare_visual_export(obj, path, model_path=None, binary=None, animations=Tr
     if target is None:
         raise UgxError('VIS has no model element for animation links.')
     targets = [model for model in models if model.get('name') in names] or [target]
-    references = {animation_reference_key(asset.findtext('file', '') or ''): asset.findtext('file', '')
-                  for model in targets for asset in model.findall('./anim/asset') if asset.get('type', '').casefold() in ('anim', 'granny')}
     outputs = []
     roots = visual_resource_roots(model_path or path)
-    output_root = roots[0] if roots else path.parent
+    output_root = next((root for root in roots if path.is_relative_to(root)), path.parent)
+    links = AnimationLinks(targets, output_root, path.parent)
     records = {}
-    source_cache = {}
+    source_cache = LastPayloadCache()
     for index, action in enumerate(actions):
-        origin = str(action.get('hwek_uax_source_path', ''))
-        reference = visual_resource_name(origin) if origin else action.name
-        key = animation_reference_key(reference)
-        if key in references:
-            reference = references[key]
-        elif not action.get('hwek_vis_unlinked') or str(action.get('vis_type', '')).strip():
-            state = str(action.get('vis_type', action.name))
-            animation = ET.SubElement(target, 'anim', type=state, exitAction=str(action.get('vis_exitAction', 'Loop')),
-                                      tweenTime=str(action.get('vis_tweenTime', '10')), tweenToAnimation='')
-            asset = ET.SubElement(animation, 'asset', type='Anim')
-            ET.SubElement(asset, 'file').text = reference
-            ET.SubElement(asset, 'weight').text = '1'
-            references[key] = reference
+        linked = links.for_action(action, target)
         if not animations:
             continue
         payload, result = prepare_uax_export(owner, action, f'{index}.uax', source_cache=source_cache, xbox360=xbox360)
-        records.setdefault(key, []).append({'action': action, 'reference': reference, 'payload': payload,
-                                            'unchanged': result['samples'] == 0,
-                                            'nodes': animation_link_nodes(targets, action, reference)})
-    reserved = set(references) | set(records)
+        if spool is not None:
+            payload = spool.keep(payload)
+        for key, (reference, nodes) in linked.items():
+            records.setdefault(key, []).append({'action': action, 'reference': reference,
+                                                'payload': payload, 'unchanged': result['samples'] == 0, 'nodes': nodes})
+    reserved = set(links.references) | set(records)
     used = {}
     for group in records.values():
         payloads = {}

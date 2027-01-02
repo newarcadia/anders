@@ -13,22 +13,35 @@ from .vertices import layout_for
 __all__ = ('resize_ugx_skeleton', 'refresh_resized_bone_bounds')
 
 
+def _expand_bounds(low, high, position):
+    for axis, value in enumerate(position):
+        low[axis] = min(low[axis], value)
+        high[axis] = max(high[axis], value)
+
+
 def refresh_resized_bone_bounds(data, model, overrides):
     lows = [[1e38]*3 for _ in model.bones]
     highs = [[-1e38]*3 for _ in model.bones]
+    active = {i for i in range(len(model.bones)) if (i, 'low') not in overrides or (i, 'high') not in overrides}
     for section in model.sections:
+        palette = {}
+        rigid = None
+        if section.rigid_only:
+            rigid = vertex_group_from_section_bone(section, section.rigid_bone_index, len(model.bones))
+            if rigid not in active:
+                continue
         for vertex in section.vertices:
             if section.rigid_only:
-                influences = [(vertex_group_from_section_bone(section, section.rigid_bone_index, len(model.bones)), 1.)]
-            else:
-                influences = [(vertex_group_from_source_bone(section, bone, len(model.bones)), weight)
-                              for bone, weight in zip(vertex.bone_indices, vertex.bone_weights)]
-            for bone, weight in influences:
-                if bone is None or weight < 1./64.:
+                _expand_bounds(lows[rigid], highs[rigid], vertex.pos)
+                continue
+            for encoded, weight in zip(vertex.bone_indices, vertex.bone_weights):
+                if weight < 1./64.:
                     continue
-                for axis, value in enumerate(vertex.pos):
-                    lows[bone][axis] = min(lows[bone][axis], value)
-                    highs[bone][axis] = max(highs[bone][axis], value)
+                if encoded not in palette:
+                    palette[encoded] = vertex_group_from_source_bone(section, encoded, len(model.bones))
+                bone = palette[encoded]
+                if bone in active:
+                    _expand_bounds(lows[bone], highs[bone], vertex.pos)
     for index, bone in enumerate(model.bones):
         for key, values in (('low', lows[index]), ('high', highs[index])):
             if (index, key) in overrides:

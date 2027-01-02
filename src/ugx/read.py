@@ -211,10 +211,92 @@ def read_indices(data: bytes, offset: int, count: int, vertex_count: int, big: b
     return [index for (index,) in struct.iter_unpack('>H' if big else '<H', memoryview(data)[offset:offset + count * 2]) if index < vertex_count]
 
 
+def _read_standard_v4_vertices(
+    data: bytes, offset: int, count: int, stride: int, layout: List[VertexLayout],
+) -> Optional[List[Vertex]]:
+    """Decode the common PC vertex record in one native unpack per vertex.
+
+    Only exact layouts are accepted. Other Univert formats retain the
+    general decoder, including partial records and packed tangent variants.
+    """
+    prefix = [("P", 17, 0, 8), ("N", 3, 8, 12), ("A0", 3, 20, 12)]
+    fields = [(entry.semantic, entry.type_id, entry.offset, entry.size) for entry in layout]
+    if fields[:3] != prefix:
+        return None
+
+    tail = fields[3:]
+    native_offset = 32
+    fmt = "<3e2x6f"
+    skinned = tail[:2] == [("I", 6, 32, 4), ("W", 9, 36, 4)]
+    if skinned:
+        native_offset += 8
+        fmt += "8B"
+        tail = tail[2:]
+    uv_count = 0
+    for channel in range(3):
+        if tail[:1] == [(f"T{channel}", 16, native_offset, 4)]:
+            uv_count += 1
+            native_offset += 4
+            fmt += "2e"
+            tail = tail[1:]
+        else:
+            break
+    color_type = 0
+    if len(tail) == 1 and tail[0][0] == "D" and tail[0][2] == native_offset:
+        color_type = tail[0][1]
+        if color_type in (5, 9) and tail[0][3] == 4:
+            fmt += "4B"
+            native_offset += 4
+        elif color_type == 4 and tail[0][3] == 16:
+            fmt += "4f"
+            native_offset += 16
+        else:
+            return None
+        tail = []
+    if tail or stride != native_offset:
+        return None
+    vertices = []
+    uv_start = 17 if skinned else 9
+    color_start = uv_start + uv_count * 2
+    record = struct.Struct(fmt)
+    if record.size != stride:
+        return None
+    for unpacked in record.iter_unpack(memoryview(data)[offset:offset + stride * count]):
+        pos = unpacked[:3]
+        normal = unpacked[3:6]
+        tangent = unpacked[6:9]
+        x, y, z = tangent
+        sign = -1.0 if sum((x * x, y * y, z * z)) < 0.5 else 1.0
+        vertex = Vertex(pos=pos, normal=normal, tangent=tangent, bitangent_sign=sign)
+        if skinned:
+            vertex.bone_indices = unpacked[9:13]
+            raw_weights = unpacked[13:17]
+            total = sum(raw_weights)
+            vertex.bone_weights = tuple(w / total if total else 0.0 for w in raw_weights)
+        if uv_count:
+            vertex.uv0 = unpacked[uv_start:uv_start + 2]
+        if uv_count >= 2:
+            vertex.uv1 = unpacked[uv_start + 2:uv_start + 4]
+        if uv_count == 3:
+            vertex.uv2 = unpacked[uv_start + 4:uv_start + 6]
+        if color_type == 4:
+            vertex.color = unpacked[color_start:color_start + 4]
+        elif color_type:
+            r, g, b, a = unpacked[color_start:color_start + 4]
+            if color_type == 5:
+                r, b = b, r
+            vertex.color = r / 255.0, g / 255.0, b / 255.0, a / 255.0
+        vertices.append(vertex)
+    return vertices
+
+
 def read_vertices_v4(data: bytes, offset: int, count: int, stride: int, layout: List[VertexLayout]) -> List[Vertex]:
     if offset < 0 or count <= 0 or stride <= 0 or offset >= len(data):
         return []
     count = min(count, (len(data) - offset) // stride)
+    standard = _read_standard_v4_vertices(data, offset, count, stride, layout)
+    if standard is not None:
+        return standard
     pos_layout = layout_for(layout, "P")
     normal_layout = layout_for(layout, "N")
     tangent_layout = tangent_layout_for(layout)
