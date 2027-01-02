@@ -63,7 +63,7 @@ from .ugx.operators import (
 from .ui.panels import HWEK_PT_track_masks, HWEK_PT_ugx_object, HWEK_PT_uax_action, HWEK_PT_uax_placement
 from .ui.preferences import HWEK_AddonPreferences
 from .porting.fbx import HWEK_OT_import_fbx, HWEK_OT_export_fbx_ugx, HWEK_PT_fbx
-from .toolkit import HWEK_OT_enable_terrain_tools, restore_terrain_tools, disable_terrain_tools
+from .toolkit import HWEK_OT_enable_terrain_tools, start_terrain_tools, disable_terrain_tools
 from .visuals.scene import synchronize_visual_documents
 from .visuals.playback import synchronize_visual_playback, update_visual_attachments
 from .visuals.properties import HWEK_VisualUV, HWEK_VisualUVSet, HWEK_VisualSettings
@@ -162,22 +162,41 @@ def unregister_legacy_panel():
             pass
 
 
+def _owns_terrain_registration(owner: str | None) -> bool:
+    owner = owner or ""
+    package = __package__ + ".terrain"
+    return (owner == package or owner.startswith(package + ".") or
+            owner.startswith(__package__ + ".terrain_bridge.") or
+            owner == "cutter_blender_terrain" or owner.startswith("cutter_blender_terrain."))
+
+
 def remove_stale_anders_menus():
+    package = __package__.removesuffix(".src")
     for menu in (bpy.types.TOPBAR_MT_file_import, bpy.types.TOPBAR_MT_file_export, bpy.types.NODE_MT_add, bpy.types.VIEW3D_MT_object_context_menu):
         for callback in tuple(getattr(menu.draw, "_draw_funcs", ())):
             code = getattr(callback, "__code__", None)
             filename = os.path.basename(code.co_filename) if code else ""
-            package = __package__.removesuffix(".src")
             owner = getattr(callback, "__module__", "") or ""
-            owned = owner == package or owner.startswith(package + ".")
-            legacy = filename in ("anders.py", "terrain.py", "terrain_fbx.py")
-            if (owned or legacy) and callback.__name__ in ("menu_import", "menu_export", "menu_ugx_material_nodes", "menu_damage_authoring"):
+            owned = owner == package or owner.startswith(package + ".") or _owns_terrain_registration(owner)
+            if (owned or filename == "anders.py") and callback.__name__ in ("menu_import", "menu_export", "menu_ugx_material_nodes", "menu_damage_authoring"):
                 menu.remove(callback)
-    for name in ("ANDERS_PT_terrain", "ANDERS_OT_import_terrain", "ANDERS_OT_export_terrain", "ANDERS_OT_bake_terrain",
-                 "ANDERS_OT_import_terrain_fbx", "ANDERS_OT_export_terrain_fbx", "ANDERS_OT_terrain_fbx_role", "ANDERS_OT_terrain_world_bounds"):
+    # Clean up left-over terrain registrations from older versions. Subpanels
+    # must precede the parent, and unrelated Blender extensions are not owned.
+    for name in (
+        "ANDERS_PT_terrain_files", "ANDERS_PT_terrain_bake", "ANDERS_PT_terrain_collision",
+        "ANDERS_PT_terrain_paint", "ANDERS_PT_terrain_grid", "ANDERS_PT_terrain",
+        "ANDERS_MT_terrain_layers", "ANDERS_OT_terrain_preview_material", "ANDERS_OT_paint_terrain_layer",
+        "ANDERS_OT_resize_terrain", "ANDERS_OT_return_terrain", "ANDERS_OT_add_terrain_layer",
+        "ANDERS_OT_import_terrain", "ANDERS_OT_export_terrain", "ANDERS_OT_bake_terrain",
+        "ANDERS_OT_import_terrain_fbx", "ANDERS_OT_export_terrain_fbx", "ANDERS_OT_terrain_fbx_role",
+        "ANDERS_OT_terrain_world_bounds",
+    ):
         cls = getattr(bpy.types, name, None)
-        if cls is not None:
+        if cls is not None and _owns_terrain_registration(getattr(cls, "__module__", "")):
             bpy.utils.unregister_class(cls)
+    for callback in tuple(bpy.app.handlers.save_pre):
+        if getattr(callback, "__name__", "") == "pack_edited_terrain_images" and _owns_terrain_registration(getattr(callback, "__module__", "")):
+            bpy.app.handlers.save_pre.remove(callback)
 
 
 def clear_session_caches(_unused=None):
@@ -326,8 +345,7 @@ def register():
         bpy.app.timers.register(ensure_builtin_hw_shader_groups_after_startup, first_interval=0.1)
     if not bpy.app.timers.is_registered(synchronize_visual_documents):
         bpy.app.timers.register(synchronize_visual_documents, first_interval=0.5, persistent=True)
-    if not bpy.app.timers.is_registered(restore_terrain_tools):
-        bpy.app.timers.register(restore_terrain_tools, first_interval=0.1, persistent=True)
+    start_terrain_tools()
 
 
 def unregister(keep_node_types=False):

@@ -13,6 +13,6 @@ def lookup(name):
     package = __package__
     for module_name in MODULE_ORDER:
         module = import_module("." + module_name, package)
-        if name in module.__all__:
+        if name in getattr(module, "__all__", ()):
             return getattr(module, name)
     raise AttributeError(f"Anders has no attribute {name!r}")

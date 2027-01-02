@@ -10,7 +10,7 @@ bl_info = {
     "version": (2026, 10, 2301),
     "blender": (4, 2, 0),
     "location": "File > Import-Export",
-    "description": "Convert FBX to UGX v4/v6 and edit Halo Wars models, materials and animations",
+    "description": "Convert FBX to UGX v4/v6 and edit Halo Wars models, materials, terrain and animations",
     "category": "Import-Export",
 }
 

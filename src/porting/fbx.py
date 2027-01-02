@@ -333,6 +333,14 @@ class HWEK_PT_fbx(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'Anders'
 
+    @classmethod
+    def poll(cls, context):
+        from ..toolkit import terrain_enabled
+        # Terrain editing has its own focused sidebar. Keep the general FBX
+        # controls for ordinary model scenes and when the bridge is not loaded.
+        return not terrain_enabled() or not any(
+            obj.get("cutter_terrain_source") for obj in context.scene.objects)
+
     def draw(self, context):
         self.layout.operator('hwek.import_fbx', icon='IMPORT')
         row = self.layout.row(align=True)

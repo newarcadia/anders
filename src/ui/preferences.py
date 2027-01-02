@@ -26,7 +26,7 @@ class HWEK_AddonPreferences(bpy.types.AddonPreferences):
     shader_directory: StringProperty(subtype="DIR_PATH", options={'HIDDEN'})
 
     toolkit_directory: StringProperty(name="Halo Wars Toolkit Folder", subtype="DIR_PATH",
-        description="Folder containing Cutter, Forge and cutter_blender_terrain.zip")
+        description="Optional folder containing Cutter and Forge launchers")
     cutter_launcher: StringProperty(name="Cutter Launcher", subtype="FILE_PATH",
         description="Optional executable or Linux launcher used for native terrain creation and export")
     forge_launcher: StringProperty(name="Forge Launcher", subtype="FILE_PATH",
@@ -34,7 +34,7 @@ class HWEK_AddonPreferences(bpy.types.AddonPreferences):
     project_file: StringProperty(name="Halo Wars Project", subtype="FILE_PATH")
     scenario_file: StringProperty(name="Cutter Scenario",
         description="Optional scenario path inside the project; leave empty to create a new scenario for Blender terrain")
-    enable_terrain: BoolProperty(name="Enable Terrain Authoring on Startup", default=False)
+    enable_terrain: BoolProperty(name="Enable Terrain Authoring on Startup", default=True)
 
     def draw(self, context):
         self.layout.prop(self, "hw1_asset_directory")
@@ -45,10 +45,14 @@ class HWEK_AddonPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, "project_file")
         self.layout.prop(self, "scenario_file")
         self.layout.prop(self, "enable_terrain")
-        self.layout.operator('hwek.enable_terrain_tools')
-        from ..toolkit import _terrain_error
-        if _terrain_error:
-            self.layout.label(text=_terrain_error, icon='ERROR')
+        from ..toolkit import terrain_status
+        status = terrain_status()
+        if status.bundled:
+            self.layout.label(text="Terrain authoring is included with Anders", icon="CHECKMARK")
+        if not status.enabled:
+            self.layout.operator('hwek.enable_terrain_tools')
+        if status.error:
+            self.layout.label(text=status.error, icon='ERROR')
 
 
 def configured_ufx_shader_directory() -> str:

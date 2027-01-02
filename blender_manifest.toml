@@ -23,4 +23,6 @@ paths = [
   "__init__.py",
   "anders.py",
   "src/",
+  "src/terrain/LICENSE",
+  "src/terrain/NOTICE",
 ]
